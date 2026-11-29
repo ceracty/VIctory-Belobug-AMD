@@ -7,7 +7,11 @@
 # -LowMemory    for PCs with 16 GB of RAM or cards with 8 GB: the Series S profile (about 5 GB less
 #               title memory), the memory budgets on, caps on copies of title memory, card copies
 #               of buffers and idle host lists. Slower in places; values can still be set with -More
-# -Console      series-x (the default) or series-s (the default with -LowMemory)
+# -LowEnd       -LowMemory and more for 16 GB of RAM and 8 GB cards: textures at most 512 (256 near
+#               the card's budget) and let go sooner, the card kept under 85 % of its budget, title
+#               copies backing off when the PC's memory shared with the card runs short, the process
+#               heaps trimmed every 15 s. A blurrier picture; for PCs that page without it
+# -Console      series-x (the default) or series-s (the default with -LowMemory or -LowEnd)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -15,6 +19,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [switch]$LowMemory,
+    [switch]$LowEnd,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -32,6 +37,7 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($LowEnd) { $LowMemory = $true }
 if (-not $Console) { $Console = if ($LowMemory) { 'series-s' } else { 'series-x' } }
 if ($LowMemory) {
     # Budgets (crates\victory-gpu\src\residency.rs): texture prefetch and idle upload storage
@@ -51,6 +57,16 @@ if ($LowMemory) {
     $settings.VICTORY_SHARED_ALLOCATORS = '1'
     # Textures sent ahead keep up to 96 MB of upload memory of their own.
     $settings.Remove('VICTORY_UPLOAD_AHEAD')
+}
+if ($LowEnd) {
+    # Textures and the card (lowvram.rs): at most 512 a side (256 from the line), the card kept
+    # under 85 % of its budget, idle copies, empty blocks and staging let go sooner.
+    $settings.VICTORY_VRAM_LOW = '1'; $settings.VICTORY_VRAM_LOW_PERCENT = '85'
+    # Copies of title memory and texture uploads back off as the PC's memory shared with the
+    # card nears its budget (residency.rs).
+    $settings.VICTORY_GPU_SHARED_PRESSURE = '1'
+    # Free memory in the process heaps given back every 15 s (heaptrim.rs).
+    $settings.VICTORY_HEAP_TRIM = '15'
 }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
