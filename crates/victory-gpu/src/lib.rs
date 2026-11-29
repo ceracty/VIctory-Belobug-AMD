@@ -62,6 +62,8 @@ mod port_journal;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(windows)]
+mod lowvram;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

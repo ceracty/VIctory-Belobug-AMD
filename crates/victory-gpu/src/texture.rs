@@ -522,6 +522,8 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // (`VICTORY_VRAM_LOW=1`: 5 s at most; upload memory is the PC's.)
+    let idle_ms = if crate::lowvram::on() { idle_ms.min(crate::lowvram::STAGING_IDLE_MS) } else { idle_ms };
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
