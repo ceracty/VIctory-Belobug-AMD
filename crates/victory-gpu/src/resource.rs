@@ -1297,8 +1297,10 @@ fn video_memory_percent() -> u64 {
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
 /// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
-/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6;
+/// unset with `VICTORY_VRAM_LOW=1`: 512, then 256 from its line,
+/// [`crate::lowvram::cap`]). Keeps 16 GB cards from filling VRAM and stalling
+/// thousands of textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1311,6 +1313,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         return 0;
     }
     let max = set.unwrap_or_else(|| match video_memory_percent() {
+        percent if crate::lowvram::on() => crate::lowvram::cap(percent, crate::lowvram::line()),
         0..92 => 1024,
         92..97 => 512,
         _ => 256,
@@ -1785,7 +1788,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    // (`VICTORY_VRAM_LOW=1`: an eighth of the budget, at most 1 GiB.)
+    let budget = memory.map(|[budget, ..]| budget);
+    let floor = if crate::lowvram::on() { crate::lowvram::floor(budget) } else { texture_floor_bytes(budget) };
     if filled < floor {
         return true;
     }
@@ -1858,15 +1863,17 @@ pub(crate) fn room_lately() -> bool {
 /// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// and 94 gives the textures about that much back. With `VICTORY_VRAM_LOW=1`
+/// its line (`VICTORY_VRAM_LOW_PERCENT`, 85) unless this is set.
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
+        let default = if crate::lowvram::on() { crate::lowvram::line() } else { 90 };
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(default, |percent| percent.clamp(50, 97))
     })
 }
 
@@ -2133,12 +2140,15 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    // (`VICTORY_VRAM_LOW=1`: down to its line, sooner; whatever
+    // `VICTORY_TEXTURE_KEEP` says.)
+    let low = crate::lowvram::on();
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
+        Some([budget, used, ..]) if keep || low => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            if low { crate::lowvram::keep(budget, used, crate::lowvram::line()) } else { crate::host::vram_keep(budget, used) }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };

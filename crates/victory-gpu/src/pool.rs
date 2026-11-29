@@ -44,6 +44,9 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     if !crate::residency::on() {
         SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        if crate::lowvram::on() {
+            low_reclaim(memory);
+        }
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
@@ -66,9 +69,33 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    if crate::lowvram::on() {
+        low_reclaim(memory);
+    }
 }
 
+/// `VICTORY_VRAM_LOW=1`, at each sweep: the empty blocks past those kept go
+/// now, not at the next piece given back (blocks of staging buffers, the
+/// PC's memory, down to [`crate::lowvram::STAGING_SPARES`]); and the line of
+/// where the card's memory is ([`crate::lowvram::log`]).
+fn low_reclaim(memory: Option<[u64; 4]>) {
+    let tick = now();
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim(tick, SPARES.load(Ordering::Relaxed), true);
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick, crate::lowvram::STAGING_SPARES.min(SPARES.load(Ordering::Relaxed)), true);
+    }
+    crate::lowvram::log(memory);
+}
+
+/// With `VICTORY_VRAM_LOW=1` [`crate::lowvram::SPARES`] whatever the card's
+/// use (at least as many as made ahead under pressure without it), [`SPARE`]
+/// where `keep` is not (the PC short of memory, `VICTORY_RESIDENCY=1`).
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    if crate::lowvram::on() {
+        return if keep { crate::lowvram::SPARES } else { SPARE };
+    }
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
