@@ -30,8 +30,37 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Openings a slab takes before it waits to be reset.
+/// Openings a slab takes before it waits to be reset ([`cap`]).
 const CAP: usize = 32;
+
+/// Openings a slab takes before it waits to be reset: [`CAP`], or
+/// `VICTORY_SHARED_ALLOCATOR_LISTS=<n>` (1 to 32; the launcher's low-memory
+/// settings: 8).
+///
+/// Each opening holds driver memory until its slab is reset, whatever it
+/// records: on an RTX 4070 Laptop's driver 207 KB of write-combined memory
+/// counted in the card's use of the PC's memory (NON_LOCAL), and that pool
+/// keeps its highest size for the rest of the run, after resets and after
+/// the allocators are let go (`tests/allocator_wc.rs`, 2026-11-29). A slab
+/// is reset only when every list recorded into it was, so one list kept long
+/// (a title's list submitted again and again) holds all its slab's openings:
+/// 32 of them, 6.6 MB, where 8 hold 1.7 MB.
+fn cap() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_ALLOCATOR_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map_or(CAP, |n| n.clamp(1, CAP as i64) as usize)
+    })
+}
+
+/// For the memory line: the lists' recordings in the slabs now (openings
+/// since each slab's last reset), each of which holds driver memory.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn openings() -> usize {
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.opened.load(Relaxed)).sum()
+}
 
 /// Whether host lists share allocators (`VICTORY_SHARED_ALLOCATORS=1`).
 pub(crate) fn on() -> bool {
@@ -98,7 +127,7 @@ impl Drop for Lease {
             } else {
                 // Left full: it takes no more openings and goes when the
                 // pool is next pruned.
-                self.slab.opened.store(CAP, Relaxed);
+                self.slab.opened.store(cap(), Relaxed);
             }
         }
         drop(pool);
@@ -108,14 +137,15 @@ impl Drop for Lease {
 /// A slab for a list that opens now: one with no open list and room, or a
 /// new one.
 fn take(device: &ID3D12Device) -> windows::core::Result<Lease> {
+    let cap = cap();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().find(|s| !s.open.load(Relaxed) && s.opened.load(Relaxed) < CAP).cloned();
+    let found = pool.iter().find(|s| !s.open.load(Relaxed) && s.opened.load(Relaxed) < cap).cloned();
     let slab = match found {
         Some(slab) => slab,
         None => {
             // Slabs nobody holds and that are full were not reset (a failed
             // reset): let them go before adding one.
-            pool.retain(|s| Arc::strong_count(s) > 1 || s.live.load(Relaxed) > 0 || s.opened.load(Relaxed) < CAP);
+            pool.retain(|s| Arc::strong_count(s) > 1 || s.live.load(Relaxed) > 0 || s.opened.load(Relaxed) < cap);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)? };
             SLABS[0].fetch_add(1, Relaxed);
@@ -355,7 +385,7 @@ mod tests {
             eprintln!("{LISTS} lists, 4 rounds: {alive} shared allocators, {} resets", SLABS[1].load(Relaxed));
             let errors = errors(&info);
             assert!(errors.is_empty(), "Direct3D errors: {errors:#?}");
-            assert!(alive <= LISTS.div_ceil(CAP) * 3, "{alive} slabs for {LISTS} lists");
+            assert!(alive <= LISTS.div_ceil(cap()) * 3, "{alive} slabs for {LISTS} lists");
             drop(lists);
         }
     }

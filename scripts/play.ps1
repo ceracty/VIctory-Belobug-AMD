@@ -58,8 +58,15 @@ if ($LowMemory) {
     # 2026-11-29-172448, RTX 4070 Laptop, 16 GB: 103,451 lists made in five minutes).
     $settings.VICTORY_LIST_IDLE_MOST = '256'
     # Command allocators shared by host lists (host\alloc.rs): ~500 KB each on an RTX 4070
-    # Laptop, 25 KB a list on a shared one.
-    $settings.VICTORY_SHARED_ALLOCATORS = '1'
+    # Laptop, 25 KB a list on a shared one; 8 lists to a shared one, not 32: each list recorded
+    # holds ~207 KB of driver memory counted as the card's use of the PC's memory until its
+    # allocator is reset, and the driver keeps that pool at its highest (tests\allocator_wc.rs).
+    $settings.VICTORY_SHARED_ALLOCATORS = '1'; $settings.VICTORY_SHARED_ALLOCATOR_LISTS = '8'
+    # The card's memory kept for render targets not made yet (resource.rs, targets_room_kept):
+    # 3 GB was measured with the Series X profile; with the Series S one they are ~1.4 GB, and the
+    # ~1.7 GB kept for nothing held the texture queue back (run 2026-11-29-175015: 15,672 textures
+    # waiting, seen as black).
+    if ($Console -eq 'series-s') { $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536' }
     # The book of what our memory is, kept with device-removed data (book.rs): 50,000 entries of
     # what is gone instead of 400,000, each with its name and notes.
     $settings.VICTORY_BOOK_GONE = '50000'
@@ -68,10 +75,10 @@ if ($LowMemory) {
 }
 if ($LowEnd) {
     # Textures and the card (lowvram.rs): at most 512 a side (256 from the line), the card kept
-    # under 75 % of its budget, idle copies, empty blocks and staging let go sooner. 75, not 85:
-    # windows of title memory go to the card's memory (below) only while it is under 80 %, and
-    # every one that does not is a copy in the PC's memory instead.
-    $settings.VICTORY_VRAM_LOW = '1'; $settings.VICTORY_VRAM_LOW_PERCENT = '75'
+    # under 85 % of its budget, idle copies, empty blocks and staging let go sooner. (75 % with
+    # the room kept for render targets held the texture queue back at ~72 % of the card: textures
+    # waiting, seen as black, run 2026-11-29-175015.)
+    $settings.VICTORY_VRAM_LOW = '1'; $settings.VICTORY_VRAM_LOW_PERCENT = '85'
     # Windows of title memory in the card's memory, filled through the bus (shadow.rs,
     # window_mapped_for): up to 1.5 GB, still only while the card is under 80 % of its budget
     # with the room kept for render targets not made yet counted as used. (1.5 GB filled the

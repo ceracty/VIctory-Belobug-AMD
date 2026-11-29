@@ -1045,7 +1045,9 @@ fn log_memory() {
          reset since they were made: {}; windows merged into one over them (VICTORY_WINDOW_MERGE) \
          since the start: {} of {:.0} MB; windows not made near the card's budget of the PC's memory \
          (VICTORY_GPU_SHARED_PRESSURE) since the start: {} of {:.0} MB; shared command allocators \
-         (VICTORY_SHARED_ALLOCATORS): {} alive, {} resets since the start; host lists since the \
+         (VICTORY_SHARED_ALLOCATORS): {} alive, {} resets since the start, {} lists' recordings in \
+         them now (VICTORY_SHARED_ALLOCATOR_LISTS; each holds ~207 KB of the PC's memory on an \
+         NVIDIA driver, whose pool keeps its highest size); host lists since the \
          start: {} taken from the idle ones, {} made because none was idle, {} thrown away after \
          their run with the idle ones full (VICTORY_LIST_IDLE_MOST)",
         mb(copies[3]),
@@ -1058,6 +1060,7 @@ fn log_memory() {
         mb(crate::shadow::WINDOWS_REFUSED[1].load(std::sync::atomic::Ordering::Relaxed)),
         crate::host::alloc::SLABS[0].load(std::sync::atomic::Ordering::Relaxed),
         crate::host::alloc::SLABS[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::alloc::openings(),
         crate::list::POOLED[0].load(std::sync::atomic::Ordering::Relaxed),
         crate::list::POOLED[1].load(std::sync::atomic::Ordering::Relaxed),
         crate::list::POOLED[2].load(std::sync::atomic::Ordering::Relaxed),
