@@ -515,6 +515,15 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// For the memory line: bytes alive of windows in the card's memory filled
+/// through the bus ([`window_mapped_most`], `VICTORY_WINDOWS_BAR_MB`); the
+/// other windows are copies in the PC's memory (some with a side on the
+/// card too), or the title's own memory (in place).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_bar_bytes() -> u64 {
+    WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -523,8 +532,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    // What is kept for render targets not made yet counts as used, as it
+    // does for the texture queue (`crate::resource::targets_room_kept`):
+    // they are made with no room test and a refused one stays refused, while
+    // a window that does not fit here is a copy in the PC's memory instead.
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size + crate::resource::targets_room_kept() > budget / 10 * 8
     {
         return None;
     }
@@ -2948,7 +2961,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
-/// and High RAM bands; Calm is unchanged.
+/// and High RAM bands; Calm is unchanged. The cap is on all the windows'
+/// bytes: those that cannot go (a list, a slot or a pass holds them, or they
+/// were asked for a moment ago) count against it, and only what is left of
+/// it keeps idle ones ([`budget_left_for_idle`]).
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
@@ -2958,6 +2974,25 @@ fn window_budget() -> Option<u64> {
             .filter(|&v| v > 0)
             .map(|v| v.saturating_mul(1 << 20))
     })
+}
+
+/// Bytes of the copies named, each once: `(unique copy identity, bytes)`
+/// (one copy may stand under several keys).
+fn unique_bytes(copies: impl Iterator<Item = (usize, u64)>) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    copies.filter(|&(id, _)| seen.insert(id)).map(|(_, bytes)| bytes).sum()
+}
+
+/// What a budget of `keep` bytes for all the windows leaves for the idle
+/// ones that may go, when the windows' bytes are `total` and `idle` of
+/// them may go: the windows held (by a list, a slot, a pass, or asked for a
+/// moment ago) come first. It counted the idle ones only, so idle windows
+/// up to the budget were kept however many bytes the held ones were, and
+/// with a budget the sweep let fewer go than without one: in run
+/// 2026-11-29-172448 (RTX 4070 Laptop, 16 GB, under 2 GB free, the High band:
+/// a 512 MB budget for idle windows) 3.2 GB of the 3.7 GB were held.
+fn budget_left_for_idle(keep: u64, total: u64, idle: u64) -> u64 {
+    keep.saturating_sub(total.saturating_sub(idle))
 }
 
 /// Oldest eligible copies to remove until their unique bytes fit `keep`.
@@ -3060,11 +3095,13 @@ pub(crate) fn let_go_idle() {
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
         } else {
+            let total = unique_bytes(map.values().map(|s| (Arc::as_ptr(s) as usize, s.len)));
+            let idle = unique_bytes(eligible.iter().map(|&(_, _, id, len)| (id, len)));
             let entries: Vec<(u64, u64, usize)> = eligible
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
-            window_victims(&entries, keep)
+            window_victims(&entries, budget_left_for_idle(keep, total, idle))
         };
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
@@ -5864,8 +5901,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        WINDOW, budget_left_for_idle, cover, default_card_limits_mb, grid, holder, longest_tail,
+        resolve_card_limits, tail_of, unique_bytes, window_of, window_victims,
     };
 
     #[test]
@@ -5898,6 +5935,25 @@ mod window_tests {
         // Without dedupe both would be picked to reach a 40 MiB cap.
         let entries = [(1u64, 30 * M, 7usize), (2, 30 * M, 7), (3, 20 * M, 8)];
         assert_eq!(window_victims(&entries, 40 * M), vec![0]);
+    }
+
+    #[test]
+    fn window_budget_counts_held_windows_against_it() {
+        const M: u64 = 1 << 20;
+        // Run 2026-11-29-172448: 3.7 GB of windows, 3.2 GB of them held, a
+        // 512 MB budget in the High band. Nothing is left for idle windows:
+        // every idle one goes.
+        assert_eq!(budget_left_for_idle(512 * M, 3700 * M, 500 * M), 0);
+        let entries = [(1u64, 300 * M, 1usize), (2, 200 * M, 2)];
+        assert_eq!(window_victims(&entries, budget_left_for_idle(512 * M, 3700 * M, 500 * M)), vec![0, 1]);
+        // Held windows under the budget leave the rest of it to idle ones:
+        // 100 MB held, a 512 MB budget, 500 MB idle: 412 MB of them stay.
+        assert_eq!(budget_left_for_idle(512 * M, 600 * M, 500 * M), 412 * M);
+        assert_eq!(window_victims(&entries, 412 * M), vec![0]);
+        // Nothing held: as before.
+        assert_eq!(budget_left_for_idle(512 * M, 500 * M, 500 * M), 512 * M);
+        // Each copy once.
+        assert_eq!(unique_bytes([(7usize, 30 * M), (7, 30 * M), (8, 20 * M)].into_iter()), 50 * M);
     }
 
     #[test]

@@ -29,8 +29,35 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Entries of what is gone that are kept.
+/// Entries of what is gone that are kept ([`gone_most`]).
 const GONE: usize = 400_000;
+
+/// Entries of what is gone that are kept: [`GONE`], or
+/// `VICTORY_BOOK_GONE=<n>` (`0`: none; the launcher's low-memory settings:
+/// 50,000, the newest). Each is a name and notes of its own besides its
+/// 80 bytes, and lists, textures and buffers are made and let go every
+/// frame: in a street on a 16 GB PC (run 2026-11-29-172448) our blocks under
+/// 4 KiB grew by 500,000 in four minutes, of which these are the likeliest.
+fn gone_most() -> usize {
+    // (Tests keep the default whatever the environment says.)
+    if cfg!(test) {
+        return GONE;
+    }
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_BOOK_GONE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(GONE)
+    })
+}
+
+/// For the memory line: entries alive and entries of what is gone kept.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn counts() -> [usize; 2] {
+    if !on() {
+        return [0; 2];
+    }
+    let book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    book.as_ref().map_or([0; 2], |b| [b.live.len(), b.gone.len()])
+}
 /// Longer than anything of ours: how far below an address its owner starts.
 const LONGEST: u64 = 2 << 30;
 /// Entries longer than this are few and looked through one by one.
@@ -111,10 +138,13 @@ impl Book {
             if entry.size > LONG {
                 self.long.retain(|&l| l != id);
             }
-            if self.gone.len() >= GONE {
+            let most = gone_most();
+            while self.gone.len() >= most.max(1) {
                 self.gone.pop_front();
             }
-            self.gone.push_back((entry, now));
+            if most > 0 {
+                self.gone.push_back((entry, now));
+            }
         }
         if self.by_object.get(&object) == Some(&id) {
             self.by_object.remove(&object);

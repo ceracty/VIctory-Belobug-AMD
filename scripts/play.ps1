@@ -52,18 +52,31 @@ if ($LowMemory) {
     # ~230 MB of buffers 1-16 MB a frame (run 2026-11-27-0752-rua-B-low, RTX 4070 Laptop, 16 GB),
     # in RAM that was being paged; the card hashes them instead, in the ~1.6 GB of VRAM left free.
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_CARD_BUFFERS_MB = '768'
-    # Idle host lists and their command allocators (list.rs, idle_most): 96 instead of 512.
-    $settings.VICTORY_LIST_IDLE_MOST = '96'
+    # Idle host lists (list.rs, idle_most): 256 instead of 512. With allocators of their own 96
+    # were kept (~500 KB each); on shared ones (below) an idle list keeps ~25-50 KB, and 96 were
+    # too few: ~200 lists a frame, ~70 made new and as many thrown away every frame (run
+    # 2026-11-29-172448, RTX 4070 Laptop, 16 GB: 103,451 lists made in five minutes).
+    $settings.VICTORY_LIST_IDLE_MOST = '256'
     # Command allocators shared by host lists (host\alloc.rs): ~500 KB each on an RTX 4070
     # Laptop, 25 KB a list on a shared one.
     $settings.VICTORY_SHARED_ALLOCATORS = '1'
+    # The book of what our memory is, kept with device-removed data (book.rs): 50,000 entries of
+    # what is gone instead of 400,000, each with its name and notes.
+    $settings.VICTORY_BOOK_GONE = '50000'
     # Textures sent ahead keep up to 96 MB of upload memory of their own.
     $settings.Remove('VICTORY_UPLOAD_AHEAD')
 }
 if ($LowEnd) {
     # Textures and the card (lowvram.rs): at most 512 a side (256 from the line), the card kept
-    # under 85 % of its budget, idle copies, empty blocks and staging let go sooner.
-    $settings.VICTORY_VRAM_LOW = '1'; $settings.VICTORY_VRAM_LOW_PERCENT = '85'
+    # under 75 % of its budget, idle copies, empty blocks and staging let go sooner. 75, not 85:
+    # windows of title memory go to the card's memory (below) only while it is under 80 %, and
+    # every one that does not is a copy in the PC's memory instead.
+    $settings.VICTORY_VRAM_LOW = '1'; $settings.VICTORY_VRAM_LOW_PERCENT = '75'
+    # Windows of title memory in the card's memory, filled through the bus (shadow.rs,
+    # window_mapped_for): up to 1.5 GB, still only while the card is under 80 % of its budget
+    # with the room kept for render targets not made yet counted as used. (1.5 GB filled the
+    # card on a 16 GB PC with textures unbounded and no room kept, run 2026-11-27-0810.)
+    $settings.VICTORY_WINDOWS_BAR_MB = '1536'
     # Copies of title memory and texture uploads back off as the PC's memory shared with the
     # card nears its budget (residency.rs).
     $settings.VICTORY_GPU_SHARED_PRESSURE = '1'

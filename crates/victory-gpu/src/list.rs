@@ -266,10 +266,18 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// For the memory line, since the start: host lists taken from the idle
+/// ones, made because none was idle, and thrown away after their run
+/// because [`idle_most`] were idle already (or their scratch did not fit
+/// [`IDLE_MOST`]'s bytes). Many made and many thrown away together say the
+/// cap is too low for the lists a frame has in the air.
+pub(crate) static POOLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -279,8 +287,17 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        Some(Idle(list, _)) => {
+            POOLED[0].fetch_add(1, Relaxed);
+            Some(list)
+        }
+        None => {
+            let made = crate::host::host().and_then(|h| h.new_list().ok());
+            if made.is_some() {
+                POOLED[1].fetch_add(1, Relaxed);
+            }
+            made
+        }
     }
 }
 
@@ -297,7 +314,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
+        if !ran.contains(&i) {
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
+            POOLED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -308,6 +329,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+        } else {
+            POOLED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }

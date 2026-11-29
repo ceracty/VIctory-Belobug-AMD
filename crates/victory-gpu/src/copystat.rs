@@ -1037,15 +1037,20 @@ fn log_memory() {
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
+    let bar = crate::shadow::window_bar_bytes();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
+         memory that is in more than one window, and is copied once for each); of them in the \
+         card's memory filled through the bus (VICTORY_WINDOWS_BAR_MB) {:.0} MB; host lists never \
          reset since they were made: {}; windows merged into one over them (VICTORY_WINDOW_MERGE) \
          since the start: {} of {:.0} MB; windows not made near the card's budget of the PC's memory \
          (VICTORY_GPU_SHARED_PRESSURE) since the start: {} of {:.0} MB; shared command allocators \
-         (VICTORY_SHARED_ALLOCATORS): {} alive, {} resets since the start",
+         (VICTORY_SHARED_ALLOCATORS): {} alive, {} resets since the start; host lists since the \
+         start: {} taken from the idle ones, {} made because none was idle, {} thrown away after \
+         their run with the idle ones full (VICTORY_LIST_IDLE_MOST)",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        mb(bar),
         lists[3],
         crate::shadow::WINDOWS_MERGED[0].load(std::sync::atomic::Ordering::Relaxed),
         mb(crate::shadow::WINDOWS_MERGED[1].load(std::sync::atomic::Ordering::Relaxed)),
@@ -1053,7 +1058,16 @@ fn log_memory() {
         mb(crate::shadow::WINDOWS_REFUSED[1].load(std::sync::atomic::Ordering::Relaxed)),
         crate::host::alloc::SLABS[0].load(std::sync::atomic::Ordering::Relaxed),
         crate::host::alloc::SLABS[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::list::POOLED[0].load(std::sync::atomic::Ordering::Relaxed),
+        crate::list::POOLED[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::list::POOLED[2].load(std::sync::atomic::Ordering::Relaxed),
     );
+    let [book_live, book_gone] = crate::book::counts();
+    if book_live + book_gone > 0 {
+        tracing::info!(
+            "memory, the book of what our memory is (VICTORY_D3D12_DRED; VICTORY_BOOK=0: none): {book_live} entries alive, {book_gone} of what is gone kept (VICTORY_BOOK_GONE)"
+        );
+    }
     let [trims, trimmed] = crate::heaptrim::trimmed();
     if trims > 0 {
         tracing::info!(
