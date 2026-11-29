@@ -2112,7 +2112,11 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // Looked at before it is swapped: every graphics draw of every
+        // recording thread comes here, and a swap takes the line for itself
+        // each time (12 translating threads, ~5,000 draws a frame, 2026-11-29),
+        // where a load shares it; the frame's first draw still swaps and wins.
+        let first = FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }

@@ -1244,11 +1244,14 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        bump_stamp(i);
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.list.len() as u32 - 1;
+                        bump_stamp(i);
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1302,6 +1305,118 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `VICTORY_VIEW_CACHE=1` (off by default; on in tests): [`view_at`] answers
+/// from a cache of each thread's own before it takes [`VIEWS`]. Every slot a
+/// draw reads through a table is looked up there, by each of the threads
+/// that translate lists (`list/thin.rs`), and the lock's shared hold is an
+/// interlocked operation on one word all of them write: with 16 of those
+/// threads a call took 21 us and the process twice the CPU of 12 (15.8 us),
+/// on an i7-14700HX (runs 2026-11-29-181753 and -182431).
+///
+/// The cache holds `(entry, generation) -> (view, stamp)` from lookups made
+/// under the lock, where the stamp is the entry's [`bump_stamp`] count then: a
+/// hit stands only while that count has not moved. It moves each time the
+/// entry changes (made, let go of by [`forget`], taken again by
+/// [`Views::entry`]), so neither the old view an entry keeps between
+/// `forget` and its next use, nor a generation come round again, is ever
+/// answered from a cache (a generation alone would allow both: Codex's
+/// review). A view of placed memory is its shape (shapes are only ever
+/// added) and its address, both in its record: it stands for good.
+fn view_cache() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// Each table entry's stamp, by chunk: made when an entry in them is first,
+/// and kept for the run (their places never move, so a reader needs no
+/// lock). Entries past them (4,194,304) are never answered from a cache.
+const ENTRY_CHUNK: usize = 1 << 12;
+static ENTRY_STAMPS: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64; ENTRY_CHUNK]>>; 1 << 10] =
+    [const { std::sync::OnceLock::new() }; 1 << 10];
+
+/// Entry `i`'s stamp, if it has one.
+fn stamp(i: u32) -> Option<u64> {
+    let i = i as usize;
+    let chunk = ENTRY_STAMPS.get(i / ENTRY_CHUNK)?.get()?;
+    Some(chunk[i % ENTRY_CHUNK].load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Entry `i` changes now: made, let go of, or taken again (under [`VIEWS`]'s
+/// write lock, which every change is made under).
+fn bump_stamp(i: u32) {
+    if !view_cache() {
+        return;
+    }
+    let i = i as usize;
+    if let Some(chunk) = ENTRY_STAMPS.get(i / ENTRY_CHUNK) {
+        let chunk = chunk.get_or_init(|| Box::new([const { std::sync::atomic::AtomicU64::new(0) }; ENTRY_CHUNK]));
+        let at = &chunk[i % ENTRY_CHUNK];
+        at.store(at.load(std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A key's own hash: the keys are a record's two words, already spread.
+#[derive(Default)]
+struct KeyHash(u64);
+
+impl std::hash::Hasher for KeyHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// A view and the stamp of its entry when it was looked up (none for views
+/// of placed memory).
+type SeenMap = std::collections::HashMap<u64, (View, u64), std::hash::BuildHasherDefault<KeyHash>>;
+
+/// A thread's views looked up lately, by record words: the newest, and those
+/// before them, which are dropped when the newest fill up ([`SEEN_MOST`]).
+#[derive(Default)]
+struct Seen {
+    new: SeenMap,
+    old: SeenMap,
+}
+
+/// Views a thread keeps in each half of [`Seen`] (some 300 KB each).
+const SEEN_MOST: usize = 2048;
+
+impl Seen {
+    fn keep(&mut self, key: u64, view: View, stamp: u64) {
+        if self.new.len() >= SEEN_MOST {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(key, (view, stamp));
+    }
+
+    fn get(&mut self, key: u64) -> Option<(View, u64)> {
+        if let Some(seen) = self.new.get(&key) {
+            return Some(seen.clone());
+        }
+        let (view, stamp) = self.old.remove(&key)?;
+        self.keep(key, view.clone(), stamp);
+        Some((view, stamp))
+    }
+}
+
+thread_local! {
+    static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::default();
+}
+
+fn seen_key(i: u32, generation: u32) -> u64 {
+    u64::from(generation) << 32 | u64::from(i)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1486,7 +1601,11 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let next = ((generation + 1) & GENERATIONS).max(1);
+        views.list[i as usize].1 = next;
+        // Before the lock is let go: no thread's cache answers for this
+        // entry as it was from here on ([`view_cache`]).
+        bump_stamp(i);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1496,14 +1615,41 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    let key = seen_key(i, generation);
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            // Seen by this thread, and the entry has not changed since
+            // ([`view_cache`]).
+            if view_cache()
+                && let Some((view, seen)) = SEEN.with(|s| s.borrow_mut().get(key))
+                && stamp(i) == Some(seen)
+            {
+                return Some(view);
+            }
+            let (view, stamped) = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                // (Under the lock: the stamp goes with the view read.)
+                ((*current == generation).then(|| view.clone())?, if view_cache() { stamp(i) } else { None })
+            };
+            if let Some(stamped) = stamped {
+                SEEN.with(|s| s.borrow_mut().keep(key, view.clone(), stamped));
+            }
+            Some(view)
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            if view_cache()
+                && let Some((view, _)) = SEEN.with(|s| s.borrow_mut().get(key))
+            {
+                return Some(view);
+            }
+            let view = views_read().placed_of(i, generation)?;
+            if view_cache() {
+                SEEN.with(|s| s.borrow_mut().keep(key, view.clone(), 0));
+            }
+            Some(view)
+        }
         _ => None,
     }
 }
@@ -2043,6 +2189,98 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    /// With each thread's cache of views ([`view_cache`], on in tests): a
+    /// view seen twice (the second from the cache) is gone once its resource
+    /// is released, here and on another thread that had seen it too, and the
+    /// entry taken again by another view answers with that one.
+    #[test]
+    fn cached_views_die_with_their_resource_and_entries_taken_again() {
+        let null = std::ptr::null();
+        let mut slots = [0u64; 2 * 4];
+        let (a, b) = (slots.as_mut_ptr() as u64, slots.as_mut_ptr() as u64 + 32);
+        // A thread that keeps its cache across what this one does: it looks
+        // up the record it is sent.
+        let (ask, asked) = std::sync::mpsc::channel::<u64>();
+        let (tell, told) = std::sync::mpsc::channel::<Option<View>>();
+        let worker = std::thread::spawn(move || {
+            for handle in asked {
+                tell.send(view(handle)).unwrap();
+            }
+        });
+        let on_worker = |handle: u64| {
+            ask.send(handle).unwrap();
+            told.recv().unwrap()
+        };
+        let first = 0x7778_0000usize as This;
+        create_srv(null, first, std::ptr::null(), a);
+        assert_eq!(view(a), Some(View::Shader(0x7778_0000, None)));
+        assert_eq!(view(a), Some(View::Shader(0x7778_0000, None)), "from the cache");
+        assert_eq!(on_worker(a), Some(View::Shader(0x7778_0000, None)));
+        assert_eq!(on_worker(a), Some(View::Shader(0x7778_0000, None)), "from the worker's cache");
+        forget(0x7778_0000);
+        assert_eq!(view(a), None, "stale after release, cache or not");
+        assert_eq!(on_worker(a), None, "stale in the worker's cache too");
+        // A new view takes a freed entry (this one, or another test's): its
+        // record names it, and the old record still names nothing.
+        let second = 0x7779_0000usize as This;
+        create_srv(null, second, std::ptr::null(), b);
+        assert_eq!(view(b), Some(View::Shader(0x7779_0000, None)));
+        assert_eq!(on_worker(b), Some(View::Shader(0x7779_0000, None)));
+        assert_eq!(view(a), None);
+        assert_eq!(on_worker(a), None);
+        forget(0x7779_0000);
+        assert_eq!(view(b), None);
+        assert_eq!(on_worker(b), None);
+        drop(ask);
+        worker.join().unwrap();
+    }
+
+    /// An entry let go of and not taken yet keeps its old view under its new
+    /// generation; a record naming that generation before the entry is taken
+    /// again (bytes the title made up, say) must not leave the old view in a
+    /// cache for when the entry holds another (Codex's review).
+    #[test]
+    fn a_cache_never_answers_for_an_entry_that_changed() {
+        let null = std::ptr::null();
+        let mut slots = [0u64; 4];
+        let a = slots.as_mut_ptr() as u64;
+        // Tests run side by side and may take the freed entry first: tried
+        // again with other resources until this one is the test's own.
+        let mut exercised = false;
+        for attempt in 0..8usize {
+            let old = 0x777a_0000 + attempt * 0x1000;
+            let new = View::Shader(old + 0x10_0000, None);
+            create_srv(null, old as This, std::ptr::null(), a);
+            let [tag, i, generation] = record_at(a).unwrap();
+            assert_eq!(tag, VIEW_TAG);
+            forget(old);
+            let next = ((generation + 1) & GENERATIONS).max(1);
+            // Asked for under the new generation before the entry is taken
+            // again: the old view (as without a cache), now cached.
+            let early = view_at(i, next);
+            // The entry taken again by another view, under that generation.
+            let taken = {
+                let mut views = views_write();
+                views.free.iter().position(|&f| f == i).map(|at| {
+                    views.free.remove(at);
+                    views.free.push(i);
+                    views.entry(new.clone())
+                })
+            };
+            if early == Some(View::Shader(old, None)) && taken == Some([i, next]) {
+                assert_eq!(view_at(i, next), Some(new.clone()), "the new view, not the cached old one");
+                exercised = true;
+            }
+            if taken.is_some() {
+                forget(old + 0x10_0000);
+            }
+            if exercised {
+                break;
+            }
+        }
+        assert!(exercised, "the entry was never this test's own to take again");
     }
 
     /// The title places its shader-visible heap in its own memory
