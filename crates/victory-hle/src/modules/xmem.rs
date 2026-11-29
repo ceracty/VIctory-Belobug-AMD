@@ -398,6 +398,8 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Its pages the title still owns ([`note_freed`]).
+    owned: AtomicUsize,
 }
 
 impl Section {
@@ -690,6 +692,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        owned: AtomicUsize::new(n),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -727,8 +730,42 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    note_freed(&gone);
     drop(gone);
     1
+}
+
+/// Pages the title freed: calls, pages, and of them pages of sections the
+/// title still owns other pages of, whose commit and contents stay until
+/// the whole section goes (a reserved section's pages cannot be decommitted
+/// one by one). Said for the 1st, 2nd, 4th.. call, to tell whether such
+/// pages are worth discarding (`MEM_RESET` through [`Section::window`] once
+/// no view shows them).
+static FREED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With the slices just taken out of the page table (each page is taken
+/// out once, so [`Section::owned`] counts down exactly without the lock).
+fn note_freed(gone: &[Slice]) {
+    let mut by_section: HashMap<usize, (usize, &Arc<Section>)> = HashMap::new();
+    for slice in gone {
+        by_section.entry(Arc::as_ptr(&slice.section) as usize).or_insert((0, &slice.section)).0 += 1;
+    }
+    let mut kept = 0;
+    for (n, section) in by_section.values() {
+        if section.owned.fetch_sub(*n, Ordering::Relaxed) > *n {
+            kept += n;
+        }
+    }
+    let calls = FREED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let pages = FREED[1].fetch_add(gone.len() as u64, Ordering::Relaxed) + gone.len() as u64;
+    let lives = FREED[2].fetch_add(kept as u64, Ordering::Relaxed) + kept as u64;
+    if calls.is_power_of_two() {
+        tracing::info!(
+            "physical pages freed by the title: {calls} calls, {} MB, {} MB of them in sections still alive",
+            (pages * PAGE as u64) >> 20,
+            (lives * PAGE as u64) >> 20
+        );
+    }
 }
 
 /// A view of our own on consecutive slices of one section, committed and

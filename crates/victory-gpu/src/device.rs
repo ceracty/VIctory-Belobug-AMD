@@ -137,6 +137,9 @@ pub extern "system" fn create(
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
     tracing::info!(version = format_args!("{version:#x}"), "D3D12.X device");
+    // Heaps trimmed now and then, if asked for (`VICTORY_HEAP_TRIM`).
+    #[cfg(windows)]
+    crate::heaptrim::start();
     if version != CHECKED_VERSION {
         tracing::warn!(
             version = format_args!("{version:#x}"),
