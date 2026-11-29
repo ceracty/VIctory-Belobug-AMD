@@ -40,7 +40,7 @@ pub(crate) struct Staging {
     /// Where in `buffer` it begins (the footprints count from there).
     base: u64,
     /// Back in the pool with the last list that names it.
-    _piece: Option<crate::pool::StagingPiece>,
+    piece: Option<crate::pool::StagingPiece>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -540,6 +540,33 @@ pub(crate) fn let_go_idle() {
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
+}
+
+/// Lets go of the staging buffers cut from staging block `block` that no
+/// list holds, used lately or not (`VICTORY_UPLOAD_BUDGET_MB`: the block is
+/// drained, `crate::pool::budget_tick`). As in [`let_go_idle`], one only the
+/// table holds is named by no list, recorded or running; its piece rests in
+/// the pool before it is used again, and the texture's next use makes a
+/// staging buffer anew (elsewhere), detiles and uploads once more. The
+/// staging buffers and their bytes let go.
+pub(crate) fn let_go_in_block(block: usize) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else {
+        return (0, 0);
+    };
+    let (mut went, mut bytes) = (0u64, 0u64);
+    map.retain(|_, s| {
+        let keep = Arc::strong_count(s) > 1 || s.piece.as_ref().is_none_or(|p| p.block() != block);
+        if !keep {
+            LET_GO[0].fetch_add(1, Relaxed);
+            LET_GO[1].fetch_add(s.bytes, Relaxed);
+            went += 1;
+            bytes += s.bytes;
+        }
+        keep
+    });
+    (went, bytes)
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
@@ -1916,7 +1943,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let s = Arc::new(Staging {
         buffer,
         base,
-        _piece: piece,
+        piece,
         #[cfg(feature = "diagnostics")]
         size: total,
         data,

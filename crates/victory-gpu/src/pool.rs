@@ -172,6 +172,11 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    /// The free bytes.
+    fn free(&self) -> u64 {
+        self.0.values().sum()
+    }
 }
 
 /// A part of a block.
@@ -193,6 +198,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Since when (ms) no new piece goes here, so that the block empties and
+    /// goes ([`Pool::drain`]); `None`: pieces may.
+    draining: Option<u64>,
 }
 
 struct Pool<B> {
@@ -206,11 +214,27 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// With a budget ([`crate::upbudget`]): pieces go to the fullest block
+    /// with room, not the first, and no block is made past this many.
+    packed: bool,
+    cap: Option<usize>,
 }
+
+/// How long a block may drain before another is picked instead (one whose
+/// staging buffers lists keep holding does not empty).
+const DRAIN_MS: u64 = 30_000;
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            packed: false,
+            cap: None,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -236,19 +260,37 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if self.packed {
+            // The fullest first, so that the emptier blocks empty and go.
+            let mut order: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.as_ref().filter(|b| b.draining.is_none() && ripe.is(b)).map(|b| (b.free.free(), i)))
+                .filter(|&(free, _)| free >= len)
+                .collect();
+            order.sort_unstable();
+            found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && block.draining.is_none()
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| b.draining.is_none())?.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -284,7 +326,7 @@ impl<B: Clone> Pool<B> {
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+        if now < self.retry_growth_at || self.cap.is_some_and(|cap| self.blocks() >= cap) {
             return None;
         }
         let block = make();
@@ -302,7 +344,8 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] =
+            Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), draining: None });
         i
     }
 
@@ -336,6 +379,12 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                    // (A drained block goes whatever is kept: it was
+                    // emptied to go.)
+                    if block.as_ref().is_some_and(|b| b.draining.is_some()) {
+                        *block = None;
+                        continue;
+                    }
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -347,6 +396,59 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    /// With a budget: the block being drained, picked now if none is. A block
+    /// is drained while every piece would fit in one block less with half a
+    /// block's room to spare, and it holds a quarter of a block or less: the emptiest
+    /// of those. Pieces resting count as held (they are, until their rest is
+    /// over). A block drained for [`DRAIN_MS`] without emptying is given up
+    /// on: the next call picks anew.
+    /// (It may be picked again then, if it is still the emptiest.)
+    fn drain(&mut self, now: u64) -> Option<usize> {
+        if let Some(i) = self.blocks.iter().position(|b| b.as_ref().is_some_and(|b| b.draining.is_some())) {
+            let since = self.blocks[i].as_ref()?.draining?;
+            if now.saturating_sub(since) < DRAIN_MS {
+                return Some(i);
+            }
+            self.blocks[i].as_mut()?.draining = None;
+            return None;
+        }
+        let mut held = vec![0u64; self.blocks.len()];
+        for (i, block) in self.blocks.iter().enumerate() {
+            if let Some(block) = block {
+                held[i] = BLOCK - block.free.free();
+            }
+        }
+        // (Resting pieces are not in `free` yet: they count as held already.)
+        let n = self.blocks() as u64;
+        let all: u64 = held.iter().sum();
+        if n < 2 || all + BLOCK / 2 > (n - 1) * BLOCK {
+            return None;
+        }
+        let (h, i) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().filter(|b| !b.free.whole(BLOCK)).map(|_| (held[i], i)))
+            .filter(|&(h, _)| h <= BLOCK / 4)
+            .min()?;
+        // At the cap, its pieces must find room again in one free range of
+        // another block: else what is let go comes back as an allocation of
+        // its own, which no drain reaches.
+        let room = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, b)| b.as_ref()?.free.0.values().max().copied())
+            .max()
+            .unwrap_or(0);
+        if room < h && self.cap.is_some_and(|cap| self.blocks() >= cap) {
+            return None;
+        }
+        self.blocks[i].as_mut()?.draining = Some(now);
+        Some(i)
     }
 }
 
@@ -380,10 +482,67 @@ pub(crate) fn memory() -> [u64; 2] {
 /// Part of a block of mapped upload memory, back in the pool when dropped.
 pub(crate) struct StagingPiece(Piece);
 
+impl StagingPiece {
+    /// The block it lies in ([`budget_tick`]).
+    pub(crate) fn block(&self) -> usize {
+        self.0.block
+    }
+}
+
 impl Drop for StagingPiece {
     fn drop(&mut self) {
         lock(&STAGING).give(self.0, now());
     }
+}
+
+/// The staging pool under `VICTORY_UPLOAD_BUDGET_MB` ([`crate::upbudget`]):
+/// fullest block first, blocks up to the budget's share, one empty kept.
+fn budgeted(pool: &mut Pool<Upload>) {
+    if let Some(budget) = crate::upbudget::budget() {
+        pool.packed = true;
+        pool.cap = Some(((crate::upbudget::staging_share(budget) / BLOCK) as usize).max(1));
+        pool.most = 1;
+    }
+}
+
+/// Once a second, with `VICTORY_UPLOAD_BUDGET_MB` ([`crate::upbudget`]):
+/// the staging blocks' empty ones beyond one go, and the block being drained
+/// ([`Pool::drain`]) loses the staging buffers in it that no list holds
+/// (`crate::texture::let_go_in_block`). Their pieces rest as any given back
+/// and the block goes once all are back. Without the budget nothing.
+pub(crate) fn budget_tick() {
+    if crate::upbudget::budget().is_none() || !on() {
+        return;
+    }
+    let tick = now();
+    let draining = {
+        let mut pool = lock(&STAGING);
+        budgeted(&mut pool);
+        let limit = SPARES.load(Ordering::Relaxed);
+        pool.reclaim(tick, limit, true);
+        pool.drain(tick)
+    };
+    // (Outside the pool's lock: the pieces let go come back through it.)
+    if let Some(block) = draining {
+        let (went, bytes) = crate::texture::let_go_in_block(block);
+        if went > 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::info!(
+                    "staging blocks over the budget's needs (VICTORY_UPLOAD_BUDGET_MB): block {block} drained, {went} staging buffers let go ({} KiB), {} blocks left; drains so far: {n}",
+                    bytes >> 10,
+                    lock(&STAGING).blocks()
+                );
+            }
+        }
+    }
+}
+
+/// Diagnostics: the mappings of the staging blocks, for the memory map.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staging_mappings() -> Vec<usize> {
+    lock(&STAGING).blocks.iter().flatten().map(|b| b.memory.1 as usize).collect()
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
@@ -394,17 +553,22 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
-        // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+    let taken = {
+        let mut pool = lock(&STAGING);
+        budgeted(&mut pool);
+        pool.take(bytes, 512, now(), || {
+            // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
+            // while commit is short; those a draw samples now still get one.)
+            let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+            if speculative && !crate::residency::allow_staging_growth(false) {
+                return None;
+            }
+            let (buffer, data) = host.upload_buffer(BLOCK)?;
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Some(Upload(buffer, data))
+        })
+    };
+    let (piece, memory, again) = taken?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -765,6 +929,72 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    /// With a budget: pieces go to the fullest block, no block past the cap,
+    /// and a block that holds little while the others have room is drained:
+    /// nothing new goes there, and it goes once its pieces are back and
+    /// rested, whatever empty blocks are kept.
+    #[test]
+    fn a_budgeted_pool_packs_caps_and_drains() {
+        let mut pool: Pool<u32> = Pool::new(1);
+        pool.packed = true;
+        pool.cap = Some(3);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mb = 1 << 20;
+        // Blocks 0 and 1 nearly full (two pieces each), block 2 a little.
+        let take = |pool: &mut Pool<u32>, len| pool.take(len, 512, 0, make).map(|t| t.0);
+        let a = [take(&mut pool, 30 * mb).unwrap(), take(&mut pool, 30 * mb).unwrap()];
+        let b = [take(&mut pool, 30 * mb).unwrap(), take(&mut pool, 30 * mb).unwrap()];
+        assert_eq!([a[0].block, a[1].block, b[0].block, b[1].block], [0, 0, 1, 1]);
+        // The cap: no block past it.
+        pool.cap = Some(2);
+        assert!(take(&mut pool, 8 * mb).is_none());
+        assert_eq!(made.get(), 2);
+        pool.cap = Some(3);
+        let c = take(&mut pool, 8 * mb).unwrap();
+        assert_eq!(c.block, 2);
+        // The fullest block with room first (block 2 has the most).
+        assert_eq!(take(&mut pool, 2 * mb).unwrap().block, 0);
+        // The pieces need all three blocks: nothing is drained.
+        assert_eq!(pool.drain(0), None);
+        // Block 1's pieces back: while they rest they still count.
+        pool.give(b[0], 0);
+        pool.give(b[1], 0);
+        assert_eq!(pool.drain(0), None);
+        // Rested, block 1 is empty (and kept, the one empty block): block
+        // 2's 8 MiB would fit elsewhere, and it is drained.
+        assert_eq!(pool.take(mb, 512, REST, make).unwrap().0.block, 0);
+        assert_eq!(pool.drain(REST), Some(2));
+        assert_eq!(pool.drain(REST + 1), Some(2));
+        // Nothing new goes to a block that drains, though it is the fuller.
+        assert_eq!(pool.take(4 * mb, 512, REST, make).unwrap().0.block, 1);
+        // Its piece back and rested: it goes, whatever empty blocks are kept.
+        pool.give(c, REST);
+        pool.reclaim(2 * REST, 1, true);
+        assert!(pool.blocks[2].is_none());
+        assert_eq!(pool.blocks(), 2);
+    }
+
+    #[test]
+    fn a_drain_that_does_not_empty_is_given_up_on() {
+        let mut pool: Pool<u32> = Pool::new(1);
+        let make = || Some(0);
+        pool.take(BLOCK / 4, 512, 0, make).unwrap();
+        pool.add(1, 0);
+        pool.add(2, 0);
+        // Block 0 holds a quarter, blocks 1 and 2 nothing: the pieces would
+        // fit in two blocks less; block 0 is drained (empty ones go anyway).
+        assert_eq!(pool.drain(0), Some(0));
+        assert_eq!(pool.drain(DRAIN_MS - 1), Some(0));
+        assert_eq!(pool.drain(DRAIN_MS), None);
+        assert!(pool.blocks[0].as_ref().unwrap().draining.is_none());
+        // Picked again at the next call.
+        assert_eq!(pool.drain(DRAIN_MS + 1), Some(0));
     }
 
     #[test]

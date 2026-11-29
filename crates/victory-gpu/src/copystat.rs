@@ -775,22 +775,43 @@ fn log_memory_map() {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
-    let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
+    // Which allocations are upload memory we know (by the mappings of the
+    // staging blocks, of the scratch chunks kept and of the memory
+    // submissions send up from): the others are buffers lists hold, or the
+    // driver's own (command memory and the like).
+    let mut owners: HashMap<usize, &'static str> = HashMap::new();
+    {
+        let mut ours: Vec<(usize, &'static str)> =
+            crate::pool::staging_mappings().into_iter().map(|at| (at, "staging blocks")).collect();
+        ours.extend(crate::host::kept_upload_mappings());
+        for (at, what) in ours {
+            // (The regions are in address order.)
+            let i = regions.partition_point(|r| r.1 <= at);
+            if let Some(r) = i.checked_sub(1).map(|i| &regions[i])
+                && at < r.1 + r.2
+            {
+                owners.insert(r.0, what);
+            }
+        }
+    }
+    let mut groups: HashMap<(usize, usize, &'static str), (u64, u64)> = HashMap::new();
     for (base, &(k, bytes)) in &by_allocation {
-        let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
+        let owner = owners.get(base).copied().unwrap_or("");
+        let group = groups.entry((k, whole.get(base).copied().unwrap_or(0), owner)).or_default();
         group.0 += 1;
         group.1 += bytes;
     }
-    let mut groups: Vec<((usize, usize), (u64, u64))> = groups.into_iter().collect();
+    let mut groups: Vec<((usize, usize, &'static str), (u64, u64))> = groups.into_iter().collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.1.1));
     let biggest: Vec<String> = groups
         .iter()
         .take(20)
-        .map(|&((k, size), (n, bytes))| {
+        .map(|&((k, size, owner), (n, bytes))| {
             format!(
-                "{n} of {:.2} MB{}: {} MB",
+                "{n} of {:.2} MB{}{}: {} MB",
                 size as f64 / (1 << 20) as f64,
                 if k == 5 { " write-combined" } else { "" },
+                if owner.is_empty() { String::new() } else { format!(" ({owner})") },
                 bytes >> 20
             )
         })
@@ -878,7 +899,13 @@ fn log_memory() {
     );
     {
         let [textures, staging] = pool;
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [sends, send_bytes] = crate::host::send_memory();
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
+             memory submissions send up from: {sends} alive {:.0} MB (VICTORY_UPLOAD_BUDGET_MB: {})",
+            mb(send_bytes),
+            crate::upbudget::budget().map_or_else(|| "not set".to_string(), |b| format!("{} MB", b >> 20))
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

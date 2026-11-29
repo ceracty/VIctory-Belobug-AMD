@@ -560,6 +560,9 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    // (`VICTORY_UPLOAD_BUDGET_MB`; nothing without it.)
+    crate::pool::budget_tick();
+    send::trim();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -2104,6 +2107,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                // (`VICTORY_UPLOAD_BUDGET_MB`: its share at most.)
+                let limit = crate::upbudget::budget().map_or(limit, |b| limit.min(crate::upbudget::scratch_share(b)));
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2123,6 +2128,24 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Diagnostics, for the memory map: the mappings of the upload memory kept
+/// for reuse here (scratch chunks no list holds, and the memory of
+/// submissions' sends, kept or in use), each with what it is.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kept_upload_mappings() -> Vec<(usize, &'static str)> {
+    let mut out: Vec<(usize, &'static str)> =
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).kept.iter().map(|(c, _)| (c.data, "kept list scratch")).collect();
+    out.extend(send::mappings().into_iter().map(|at| (at, "memory submissions send up from")));
+    out
+}
+
+/// Diagnostics, for the memory line: the memories submissions send up from
+/// that are alive (kept or in use), and their bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn send_memory() -> [u64; 2] {
+    [send::LIVE[0].load(Ordering::Relaxed), send::LIVE[1].load(Ordering::Relaxed)]
 }
 
 /// Lets go of the scratch chunks kept idle, when the system is short of
