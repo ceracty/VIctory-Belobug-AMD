@@ -1027,6 +1027,13 @@ fn log_memory() {
         crate::host::alloc::SLABS[0].load(std::sync::atomic::Ordering::Relaxed),
         crate::host::alloc::SLABS[1].load(std::sync::atomic::Ordering::Relaxed),
     );
+    let [trims, trimmed] = crate::heaptrim::trimmed();
+    if trims > 0 {
+        tracing::info!(
+            "memory, process heaps trimmed (VICTORY_HEAP_TRIM) since the start: {trims} times, at least {:.0} MB let go",
+            mb(trimmed)
+        );
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),
