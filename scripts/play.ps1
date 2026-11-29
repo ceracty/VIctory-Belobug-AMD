@@ -10,7 +10,8 @@
 # -LowEnd       -LowMemory and more for 16 GB of RAM and 8 GB cards: textures at most 512 (256 near
 #               the card's budget) and let go sooner, the card kept under 85 % of its budget, title
 #               copies backing off when the PC's memory shared with the card runs short, the process
-#               heaps trimmed every 15 s. A blurrier picture; for PCs that page without it
+#               heaps trimmed every 15 s, upload memory held to 1 GB. A blurrier picture; for PCs
+#               that page without it
 # -Console      series-x (the default) or series-s (the default with -LowMemory or -LowEnd)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -67,6 +68,9 @@ if ($LowEnd) {
     $settings.VICTORY_GPU_SHARED_PRESSURE = '1'
     # Free memory in the process heaps given back every 15 s (heaptrim.rs).
     $settings.VICTORY_HEAP_TRIM = '15'
+    # Upload memory (upbudget.rs): 512 MB of staging blocks (fullest first, nearly empty ones
+    # drained), 256 MB of idle send memory, 128 MB of idle list scratch.
+    $settings.VICTORY_UPLOAD_BUDGET_MB = '1024'
 }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
