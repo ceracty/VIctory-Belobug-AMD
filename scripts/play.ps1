@@ -4,12 +4,18 @@
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
+# -LowMemory    for PCs with 16 GB of RAM or cards with 8 GB: the Series S profile (about 5 GB less
+#               title memory), the memory budgets on, caps on copies of title memory, card copies
+#               of buffers and idle host lists. Slower in places; values can still be set with -More
+# -Console      series-x (the default) or series-s (the default with -LowMemory)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$LowMemory,
+    [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
@@ -26,6 +32,26 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if (-not $Console) { $Console = if ($LowMemory) { 'series-s' } else { 'series-x' } }
+if ($LowMemory) {
+    # Budgets (crates\victory-gpu\src\residency.rs): texture prefetch and idle upload storage
+    # held back under pressure, freed memory let go sooner.
+    $settings.VICTORY_RESIDENCY = '1'; $settings.VICTORY_RESIDENCY_LIMITED = '1'
+    # Copies of title memory (shadow.rs, window_budget): at most 2 GB while RAM is short.
+    $settings.VICTORY_WINDOW_BUDGET_MB = '2048'
+    # Card copies of title buffers (shadow.rs, card_limits): from 1 MB up, at most 768 MB of
+    # VRAM (up to twice that with the "before" twins of copies shaders write). With the 8 GB cards' default (16 MB up, 512 MB) the CPU compared and snapshotted
+    # ~230 MB of buffers 1-16 MB a frame (run 2026-11-27-0752-rua-B-low, RTX 4070 Laptop, 16 GB),
+    # in RAM that was being paged; the card hashes them instead, in the ~1.6 GB of VRAM left free.
+    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_CARD_BUFFERS_MB = '768'
+    # Idle host lists and their command allocators (list.rs, idle_most): 96 instead of 512.
+    $settings.VICTORY_LIST_IDLE_MOST = '96'
+    # Command allocators shared by host lists (host\alloc.rs): ~500 KB each on an RTX 4070
+    # Laptop, 25 KB a list on a shared one.
+    $settings.VICTORY_SHARED_ALLOCATORS = '1'
+    # Textures sent ahead keep up to 96 MB of upload memory of their own.
+    $settings.Remove('VICTORY_UPLOAD_AHEAD')
+}
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
@@ -45,4 +71,4 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try { & $victory run $Exe --execute --console $Console } finally { Pop-Location }

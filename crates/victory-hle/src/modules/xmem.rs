@@ -651,9 +651,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+    // A pagefile-backed section. The reserved default commits pages on
+    // demand: the title asks for 6.1 GiB at once. A committed section
+    // charges its full size against the system commit limit at creation.
+    let committed = pool_committed();
     // SAFETY: plain section creation.
     let handle = unsafe {
         CreateFileMappingW(
@@ -663,7 +664,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             // touched, and committing a reserved one page by page costs a
             // wineserver request each that scans every range committed so
             // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if committed { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
@@ -683,7 +684,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::title_memory_section(handle as usize, size as u64, committed);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1780,10 +1781,21 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     true
 }
 
+/// Whether the page pool's sections are made committed whole
+/// (`VICTORY_POOL_COMMITTED=1`, and always under Wine): only such a section
+/// can be opened as a host heap, for windows in place (`VICTORY_INPLACE`).
+/// The whole size is charged to the PC's commit at once (to the paging
+/// file, not to the working set).
+fn pool_committed() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| on_wine() || std::env::var_os("VICTORY_POOL_COMMITTED").is_some_and(|v| v == "1"));
+    *ON
+}
+
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+    if pool_committed() {
+        return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {

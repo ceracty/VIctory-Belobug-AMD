@@ -275,9 +275,138 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// Whether a thread's name is one of the runtime's "D3D Background Thread"s,
+/// where the driver compiles shaders again for minutes after pipelines were
+/// made or loaded.
+fn is_driver_background(name: &str) -> bool {
+    name.starts_with("D3D Background Thread")
+}
+
+/// The ids of our process's threads whose names [`is_driver_background`].
+fn driver_background_threads() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    let mut found = Vec::new();
+    // SAFETY: a snapshot walked with a sized entry; handles opened here are
+    // closed; the name is the system's, freed as asked.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == own {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    let mut name = std::ptr::null_mut();
+                    if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                        if is_driver_background(&String::from_utf16_lossy(std::slice::from_raw_parts(name, len))) {
+                            found.push(entry.th32ThreadID);
+                        }
+                        LocalFree(name.cast());
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    found
+}
+
+/// `VICTORY_DRIVER_THREADS=0`: the driver's background threads are left as
+/// they are. By default a thread of ours finds them (they appear after the
+/// device is made, and more may come) and gives them the lowest priority and,
+/// where the processor has two kinds of cores, the slow ones. Run 2026-11-27
+/// 15:47 (i7-14700HX, RTX 4070 Laptop): four of them ran ~213 ms a frame each
+/// beside the lists' translation. Switching their work off
+/// (`VICTORY_D3D12_BACKGROUND=0`) needs Windows' developer mode (refused,
+/// `ok=false`, in run 16:02); this needs nothing. Their work still runs, on
+/// what the title's and our threads leave free.
+pub(crate) fn calm_driver_threads() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("VICTORY_DRIVER_THREADS").is_some_and(|v| v == "0") {
+        tracing::info!("the driver's background threads are left as they are (VICTORY_DRIVER_THREADS=0)");
+        return;
+    }
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-driver-calm".into()).spawn(|| {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_LOWEST,
+                THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+            };
+            let sets = cpu_sets();
+            let fast = fast_by_class(&sets);
+            let slow: Vec<u32> = if fast.is_empty() {
+                Vec::new()
+            } else {
+                sets.iter().map(|s| s.0).filter(|id| !fast.contains(id)).collect()
+            };
+            let mut done = std::collections::HashSet::new();
+            let mut quiet = 0u32;
+            loop {
+                let mut new = 0;
+                for id in driver_background_threads() {
+                    if !done.insert(id) {
+                        continue;
+                    }
+                    // SAFETY: a thread of our own process; the handle is closed
+                    // here, and the set ids are the system's own.
+                    let (priority, placed) = unsafe {
+                        let thread = OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, id);
+                        if thread.is_null() {
+                            continue;
+                        }
+                        let priority = SetThreadPriority(thread, THREAD_PRIORITY_LOWEST) != 0;
+                        let placed = !slow.is_empty() && SetThreadSelectedCpuSets(thread, slow.as_ptr(), slow.len() as u32) != 0;
+                        CloseHandle(thread);
+                        (priority, placed)
+                    };
+                    new += 1;
+                    tracing::info!(
+                        thread = id,
+                        priority,
+                        slow_cores = if placed { slow.len() } else { 0 },
+                        "a driver background thread is given the lowest priority (VICTORY_DRIVER_THREADS=0: not)"
+                    );
+                }
+                // Every 2 s until some were found and none came for a minute,
+                // then every 30 s.
+                quiet = if new > 0 { 0 } else { quiet + 1 };
+                let wait = if done.is_empty() || quiet < 30 { 2 } else { 30 };
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "the driver's background threads could not be watched");
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_driver_background_threads_are_known_by_their_name() {
+        assert!(is_driver_background("D3D Background Thread 0"));
+        assert!(is_driver_background("D3D Background Thread 12"));
+        assert!(!is_driver_background("victory-list-0"));
+        assert!(!is_driver_background(""));
+        // Our own thread is no driver thread.
+        assert!(driver_background_threads().is_empty());
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

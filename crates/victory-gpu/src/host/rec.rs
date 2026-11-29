@@ -42,13 +42,46 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    /// Its allocator, or its lease on a shared one (`super::alloc`).
+    lane: super::alloc::Lane,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
-    pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    pub(crate) fn new(list: ID3D12GraphicsCommandList, lane: super::alloc::Lane) -> Self {
+        Self { list, lane, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    }
+
+    /// The list, opened on a shared allocator if it was reset since its
+    /// last use.
+    #[inline]
+    fn open(&self) -> &ID3D12GraphicsCommandList {
+        if self.lane.fresh()
+            && let Err(e) = self.lane.begin(&self.list)
+        {
+            super::fail(format_args!("a host command list did not open on a shared allocator ({e})"));
+        }
+        &self.list
+    }
+
+    /// The list was closed (`HostList::close`).
+    pub(crate) fn closed(&self) {
+        self.lane.closed();
+    }
+
+    /// Lets the list's recording go: with its own allocator, both are reset
+    /// and the list is open again; on a shared one it opens at its next
+    /// use.
+    ///
+    /// # Safety
+    /// No submission of the list may still run.
+    pub(crate) unsafe fn reset(&self) -> windows::core::Result<()> {
+        // What was held belonged to the recording let go.
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
+        self.any.store(false, Relaxed);
+        // SAFETY: the caller's.
+        unsafe { self.lane.reset(&self.list) }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -65,7 +98,7 @@ impl Rec {
                 self.flush();
             }
             // SAFETY: the caller's.
-            unsafe { self.list.ResourceBarrier(barriers) };
+            unsafe { self.open().ResourceBarrier(barriers) };
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,7 +106,7 @@ impl Rec {
         // that no call holds two changes of one resource.
         if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
             // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.0) };
+            unsafe { self.open().ResourceBarrier(&held.0) };
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
@@ -93,7 +126,7 @@ impl Rec {
         }
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.0) };
+        unsafe { self.open().ResourceBarrier(&held.0) };
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
@@ -120,7 +153,7 @@ impl std::ops::Deref for Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
-        &self.list
+        self.open()
     }
 }
 

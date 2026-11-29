@@ -3004,10 +3004,23 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
+    let mut idle_frames: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let mut keep = u64::MAX;
+    // The card's use of the PC's memory near its budget (`crate::residency`):
+    // every window nothing holds goes sooner, whatever the RAM bands say.
+    match crate::residency::shared_level() {
+        0 => {}
+        1 => {
+            idle_ms = idle_ms.min(1_000);
+            idle_frames = 2;
+        }
+        _ => {
+            idle_ms = idle_ms.min(250);
+            idle_frames = 1;
+        }
+    }
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
     {
@@ -3036,7 +3049,7 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(&key, s)| {
@@ -5141,7 +5154,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .range((at.saturating_sub(LONGEST_PLACED_WINDOW.load(Ordering::Relaxed)), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
@@ -5531,6 +5544,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+// A sized ask can span multiple grid cells. Keep an upper bound on the
+// lookback for remaps, updated under the LOOSE write lock.
+static LONGEST_PLACED_WINDOW: AtomicU64 = AtomicU64::new(WINDOW);
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
@@ -5561,6 +5577,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    // Windows the new one takes the place of ([`merge`]): out of the table
+    // here, let go of after the lock.
+    let mut merged: Vec<Arc<Shadow>> = Vec::new();
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -5569,19 +5588,109 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         // that begins in a cell below and reaches this far is passed over:
         // the ask then makes its own).
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
+        match holder(there, address, end) {
+            Some(window) => window,
+            None if merge() => {
+                // None holds the ask: one window over the ask and the copies
+                // in its cell that it overlaps, instead of another copy of
+                // the same memory beside them. Only windows nothing holds
+                // but the table: one a descriptor slot shows must stay where
+                // it is (the pass that brings the slot's copy up to date
+                // finds it by its own name, `find`), and one handed out a
+                // moment ago may be on its way into a slot.
+                let over: Vec<(u64, u64)> = map
+                    .range((cell, 0)..(named.0 + named.1, 0))
+                    .filter(|(key, shadow)| {
+                        key.0 + key.1 > named.0
+                            && shadow.place.is_none()
+                            && Arc::strong_count(shadow) == 1
+                            && crate::host::references(&shadow.buffer) <= 1
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                let union = union_of(named, &over);
+                if union != named {
+                    for key in &over {
+                        if let Some(shadow) = map.remove(key) {
+                            merged.push(shadow);
+                        }
+                    }
+                }
+                union
+            }
+            None => named,
+        }
     } else {
         named
     };
+    if !merged.is_empty() {
+        WINDOWS_MERGED[0].fetch_add(merged.len() as u64, Ordering::Relaxed);
+        WINDOWS_MERGED[1].fetch_add(merged.iter().map(|s| s.len).sum::<u64>(), Ordering::Relaxed);
+    }
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
-        return Some(shadow.clone());
+        let found = shadow.clone();
+        drop(map);
+        retire_merged(merged);
+        return Some(found);
     }
+    // (The windows merged go once the new one is in the table; whatever
+    // holds them keeps them until then.)
+    let made = make_loose(&mut map, start, len, &note);
+    drop(map);
+    retire_merged(merged);
+    made
+}
+
+/// Windows taken out of the table for a merged one: they go when no list
+/// and no slot holds them, and not while a submission may still read them.
+fn retire_merged(merged: Vec<Arc<Shadow>>) {
+    for shadow in merged {
+        crate::host::retire(shadow);
+    }
+}
+
+/// Whether an ask that no window holds makes one window over itself and
+/// the windows of its cell it overlaps, which then leave the table
+/// (`VICTORY_WINDOW_MERGE=1`; off by default). With windows finer than
+/// their 4 MiB cell (`VICTORY_WINDOW_KB`, `VICTORY_WINDOW_TAILS`) each ask
+/// that fit no window made one of its own beside the others: in run
+/// 2026-11-27-0848 (RTX 4070 Laptop, 16 GB) 3,914 MB of windows lay over
+/// 2,317 MB of title memory. This is the page-owns-one-copy rule of other
+/// emulators' buffer caches (yuzu's joined overlaps, shadPS4's page
+/// granularity), within a cell.
+fn merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_MERGE").is_some_and(|v| v == "1"))
+}
+
+/// Windows merged away and their bytes, since the start (memory line).
+pub(crate) static WINDOWS_MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Windows not made, and their bytes, since the start, because the card's
+/// use of the PC's memory was near its budget (memory line).
+pub(crate) static WINDOWS_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The window (start, bytes) over `named` and every window of `over`.
+fn union_of(named: (u64, u64), over: &[(u64, u64)]) -> (u64, u64) {
+    let lo = over.iter().map(|w| w.0).fold(named.0, u64::min);
+    let hi = over.iter().map(|w| w.0 + w.1).fold(named.0 + named.1, u64::max);
+    (lo, hi - lo)
+}
+
+/// A new window of title memory `[start, start + len)`, put in the table.
+fn make_loose(
+    map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
+    start: u64,
+    len: u64,
+    note: &dyn Fn(&Shadow),
+) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
+        LONGEST_PLACED_WINDOW.fetch_max(len, Ordering::Relaxed);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
@@ -5597,6 +5706,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
+    }
+    // The card's use of the PC's memory at 90 % of its budget or more
+    // (`crate::residency::shared_level`): no new window there. The caller
+    // goes without, as when the memory cannot be had (a draw is left out,
+    // a slot shows nothing) until windows are let go; going on, the device
+    // was lost at the budget in every run on a 16 GB PC.
+    if crate::residency::shared_level() >= 2 {
+        WINDOWS_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        WINDOWS_REFUSED[1].fetch_add(len, Ordering::Relaxed);
+        return None;
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -5637,9 +5756,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
+/// bytes), each with the asking that last took it; the askings so far; and
+/// the number of copies at which the idle ones are looked for next.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, usize)> = Mutex::new((0, BTreeMap::new(), 0));
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5660,6 +5780,15 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
+///
+/// The new copy's buffer is made with the map's lock let go: making it and
+/// waiting for it to be mapped took up to hundreds of ms, and every list
+/// thread asking for any such view waited behind it (run 2026-11-27 11:33,
+/// timeline at 160 s: the 12 list threads ran ~30 ms and waited ~230 ms a
+/// frame here, ~375 copies made a frame). The idle ones are looked for once
+/// every [`MANY`] copies made, not at every one (2,981 were kept, each
+/// looked at, under the lock, for each of them): at most that many more idle
+/// ones (64 KiB of the PC's memory each at least) wait to go.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
@@ -5671,27 +5800,41 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
-    }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
+    {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map, _) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, map, next_look) = &mut *guard;
+    *tick += 1;
+    let now = *tick;
+    // Another thread made the same one meanwhile: theirs, as a list or a
+    // slot may hold it already (ours goes with its last reference).
+    if let Some((theirs, used)) = map.get_mut(&(address, len)) {
+        *used = now;
+        theirs.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Some(theirs.clone());
+    }
+    if map.len() >= (*next_look).max(MANY) {
+        // Held by the map alone (no list), its buffer by the copy alone (no
+        // slot shows it), and not asked for lately.
+        map.retain(|_, (shadow, used)| {
+            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+        });
+        *next_look = map.len() + MANY;
+    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -5724,6 +5867,18 @@ mod window_tests {
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
+
+    #[test]
+    fn a_merged_window_covers_the_ask_and_every_window_it_overlaps() {
+        const M: u64 = 1 << 20;
+        let cell = 0x10_0000_0000u64;
+        // Asked [cell+1M, cell+2M); windows at [cell, cell+1.5M) and [cell+1.5M, cell+3M).
+        let named = (cell + M, M);
+        let over = [(cell, 3 * M / 2), (cell + 3 * M / 2, 3 * M / 2)];
+        assert_eq!(super::union_of(named, &over), (cell, 3 * M));
+        // Nothing overlapped: the ask's own window.
+        assert_eq!(super::union_of(named, &[]), named);
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {

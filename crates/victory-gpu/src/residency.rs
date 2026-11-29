@@ -110,7 +110,81 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    // Near the card's budget of the PC's memory: slices of blocks already
+    // made only, no new block (a bake still may: it is one-shot).
+    if !bake && shared_level() >= 2 {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
+}
+
+/// Whether the PC's memory the card uses is watched against its budget
+/// (`VICTORY_GPU_SHARED_PRESSURE=1`; off by default).
+///
+/// The system gives the card a budget of the PC's memory (about half of
+/// it: 7,385 MB on a 16 GB RTX 4070 Laptop), where shared buffers, upload
+/// buffers and what does not fit on the card lie. In every run on that PC
+/// the device was removed (0x887A0007) as that use reached the budget (run
+/// 2026-11-27 10:02: 1,059 MB, then 5,590, then 7,127 of 7,385 MB in the
+/// second the device went), with no timeout in the system's log and no page
+/// fault in the device-removed data. With this on, the window sweep and the
+/// texture uploads let go and hold back before the budget is reached.
+fn shared_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_SHARED_PRESSURE").is_some_and(|v| v == "1"))
+}
+
+static SHARED_NEXT: AtomicU64 = AtomicU64::new(0);
+static SHARED_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The level for a sample of the card's use of the PC's memory: 0 calm, 1
+/// from 80 % of the budget, 2 from 90 %; a level is left only 5 points
+/// below where it is entered, so a use near a line does not flip it.
+fn shared_level_for(was: u8, used: u64, budget: u64) -> u8 {
+    if budget == 0 {
+        return 0;
+    }
+    let percent = used.saturating_mul(100) / budget;
+    match was {
+        2 if percent >= 85 => 2,
+        1 | 2 if percent >= 90 => 2,
+        1 | 2 if percent >= 75 => 1,
+        _ if percent >= 90 => 2,
+        _ if percent >= 80 => 1,
+        _ => 0,
+    }
+}
+
+/// How near the card's use of the PC's memory is to its budget (0, 1 or 2,
+/// [`shared_level_for`]), sampled at most every 100 ms. Always 0 with the
+/// switch off.
+pub(crate) fn shared_level() -> u8 {
+    if !shared_on() {
+        return 0;
+    }
+    let now = crate::host::coarse_ms();
+    let next = SHARED_NEXT.load(Ordering::Relaxed);
+    if now >= next
+        && SHARED_NEXT
+            .compare_exchange(next, now.saturating_add(100), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory())
+    {
+        let was = SHARED_LEVEL.load(Ordering::Relaxed);
+        let level = shared_level_for(was, used, budget);
+        if level != was {
+            SHARED_LEVEL.store(level, Ordering::Relaxed);
+            tracing::warn!(
+                level,
+                used_mib = used >> 20,
+                budget_mib = budget >> 20,
+                frame = crate::frame::current(),
+                "the card's use of the PC's memory against its budget (VICTORY_GPU_SHARED_PRESSURE): \
+                 0 calm, 1 windows let go sooner and texture prefetch held, 2 also no new upload memory"
+            );
+        }
+    }
+    SHARED_LEVEL.load(Ordering::Relaxed)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -138,7 +212,8 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    // The card's use of the PC's memory near its budget is pressure too.
+    let pressure = next_pressure(was, physical, commit) || shared_level() >= 1;
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -229,5 +304,28 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::shared_level_for;
+    const B: u64 = 7385;
+
+    #[test]
+    fn levels_enter_at_80_and_90_percent() {
+        assert_eq!(shared_level_for(0, B * 79 / 100, B), 0);
+        assert_eq!(shared_level_for(0, B * 81 / 100, B), 1);
+        assert_eq!(shared_level_for(0, 7127, B), 2, "the use at which run 2026-11-27 10:02 lost the device");
+        assert_eq!(shared_level_for(0, 1, 0), 0, "no budget known");
+    }
+
+    #[test]
+    fn levels_are_left_five_points_below_their_entry() {
+        assert_eq!(shared_level_for(1, B * 77 / 100, B), 1);
+        assert_eq!(shared_level_for(1, B * 74 / 100, B), 0);
+        assert_eq!(shared_level_for(2, B * 86 / 100, B), 2);
+        assert_eq!(shared_level_for(2, B * 84 / 100, B), 1);
+        assert_eq!(shared_level_for(2, B * 70 / 100, B), 0);
     }
 }

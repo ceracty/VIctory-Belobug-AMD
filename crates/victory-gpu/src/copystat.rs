@@ -1013,10 +1013,19 @@ fn log_memory() {
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         reset since they were made: {}; windows merged into one over them (VICTORY_WINDOW_MERGE) \
+         since the start: {} of {:.0} MB; windows not made near the card's budget of the PC's memory \
+         (VICTORY_GPU_SHARED_PRESSURE) since the start: {} of {:.0} MB; shared command allocators \
+         (VICTORY_SHARED_ALLOCATORS): {} alive, {} resets since the start",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
+        crate::shadow::WINDOWS_MERGED[0].load(std::sync::atomic::Ordering::Relaxed),
+        mb(crate::shadow::WINDOWS_MERGED[1].load(std::sync::atomic::Ordering::Relaxed)),
+        crate::shadow::WINDOWS_REFUSED[0].load(std::sync::atomic::Ordering::Relaxed),
+        mb(crate::shadow::WINDOWS_REFUSED[1].load(std::sync::atomic::Ordering::Relaxed)),
+        crate::host::alloc::SLABS[0].load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::alloc::SLABS[1].load(std::sync::atomic::Ordering::Relaxed),
     );
     if memory_categories() {
         let fields: &[(&str, u64)] = &[

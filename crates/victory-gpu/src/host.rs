@@ -1041,6 +1041,9 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
         }
+        // Without developer mode the above is refused: the driver's
+        // background threads are made to yield instead (VICTORY_DRIVER_THREADS).
+        crate::cores::calm_driver_threads();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1314,10 +1317,10 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     drop(overflow);
 }
 
-/// A host command list and its allocator, always used together.
+/// A host command list and its allocator (its own, or a lease on a shared
+/// one, `alloc`), always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
-    /// With barriers held and joined (`rec`).
+    /// With barriers held and joined, and its allocator (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1336,7 +1339,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<StatePrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1375,8 +1378,12 @@ pub(crate) struct HostList {
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
 
-/// A list's prelude: an allocator and a closed list.
+/// An allocator and a closed list (the submission's own lists use them).
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A host list's prelude: its allocator (or a lease on a shared one,
+/// `alloc`) and a closed list.
+type StatePrelude = (alloc::Lane, ID3D12GraphicsCommandList);
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -3878,6 +3885,7 @@ fn late_line(frames: f64) {
     }
 }
 
+pub(crate) mod alloc;
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
@@ -4243,6 +4251,30 @@ impl Host {
                 Ok((allocator, list))
             })()
         };
+        match made {
+            Ok(prelude) => Some(prelude),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
+    /// A host list's prelude: on its own allocator, or on a shared one
+    /// (`alloc`), closed.
+    fn make_state_prelude(&self) -> Option<StatePrelude> {
+        // SAFETY: plain object creation.
+        let made: windows::core::Result<StatePrelude> = unsafe {
+            (|| {
+                let (lane, allocator) = alloc::Lane::new(&self.device)?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                lane.closed();
+                Ok((lane, list))
+            })()
+        };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => Some(prelude),
@@ -4256,9 +4288,7 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let (lane, allocator) = alloc::Lane::new(&self.device)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -4267,7 +4297,7 @@ impl Host {
             )?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(self.make_state_prelude());
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4293,8 +4323,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
-                list: rec::Rec::new(list),
+                list: rec::Rec::new(list, lane),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6553,6 +6582,7 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.list.closed();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -6613,11 +6643,16 @@ impl HostList {
             }
         }
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
+        let reset = unsafe { self.list.reset() };
+        // On shared allocators the prelude's last recording goes too, so
+        // that its slab can be reset; it opens again when it is next
+        // recorded. (Its own allocator is reset when it is recorded.)
+        if alloc::on()
+            && let Some(Some((lane, list))) = self.prelude.get()
+        {
+            // SAFETY: the prelude ran with the list's submissions, all waited for.
+            let _ = unsafe { lane.reset(list) };
+        }
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -7004,18 +7039,19 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
+        let Some((lane, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| host().and_then(|h| h.make_state_prelude()))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); the textures are live. Its last recording goes, and it is
+        // opened again (on its own allocator, or on a shared one).
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            lane.reset(list).and_then(|()| {
+                lane.begin(list)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7037,6 +7073,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        lane.closed();
         list.cast().ok()
     }
 

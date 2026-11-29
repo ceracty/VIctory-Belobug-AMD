@@ -85,6 +85,11 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+`-LowMemory` is for PCs with 16 GB of RAM or cards with 8 GB: the Series S
+profile, the memory budgets on, and caps on copies of title memory (2 GB while
+RAM is short), card copies of buffers from 1 MB up (768 MB) and idle host
+lists (96). On an RTX 4070 Laptop with 16 GB the first try ran at 1-11 fps:
+21 GB private with 2-5 GB of it in memory, the rest paged.
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
