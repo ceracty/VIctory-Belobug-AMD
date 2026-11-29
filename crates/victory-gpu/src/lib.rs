@@ -108,6 +108,8 @@ pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
+mod upbudget;
+#[cfg(windows)]
 mod upload;
 #[cfg(windows)]
 mod watch;

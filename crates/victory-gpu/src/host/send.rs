@@ -110,17 +110,63 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When it was given back ([`now_ms`]), while it is kept.
+    since: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+/// Those alive (kept or in use) and their bytes, for the memory line.
+pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Diagnostics: the mappings of those alive, for the memory map.
+#[cfg(feature = "diagnostics")]
+static MAPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(self.size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        MAPPED.lock().unwrap_or_else(|e| e.into_inner()).retain(|&at| at != self.data);
+    }
+}
+
+/// Diagnostics: the mappings of the memories alive.
+#[cfg(feature = "diagnostics")]
+pub(super) fn mappings() -> Vec<usize> {
+    MAPPED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]); with
+/// `VICTORY_UPLOAD_BUDGET_MB` its share at most ([`crate::upbudget`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    let most = if on_card() { 256 << 20 } else { 768 << 20 };
+    crate::upbudget::budget().map_or(most, |b| most.min(crate::upbudget::send_share(b)))
+}
+
+/// Once a second (`Host`'s sweep), with `VICTORY_UPLOAD_BUDGET_MB` only:
+/// memories kept and not taken again for [`crate::upbudget::IDLE_MS`] go.
+/// (A kept one came back after its submission ran: nothing on the card
+/// reads it.)
+pub(super) fn trim() {
+    if crate::upbudget::budget().is_none() {
+        return;
+    }
+    let now = now_ms();
+    let gone: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, kept): (Vec<Memory>, Vec<Memory>) =
+            std::mem::take(&mut *spare).into_iter().partition(|m| now.saturating_sub(m.since) >= crate::upbudget::IDLE_MS);
+        *spare = kept;
+        old
+    };
+    // Freed outside the lock.
+    drop(gone);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -152,21 +198,32 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    LIVE[0].fetch_add(1, Ordering::Relaxed);
+    LIVE[1].fetch_add(size, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    MAPPED.lock().unwrap_or_else(|e| e.into_inner()).push(data as usize);
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        since: 0,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+pub(super) fn give_back(mut memory: Memory) {
+    memory.since = now_ms();
+    let mut gone = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+            gone.push(spare.remove(0));
+        }
     }
+    // Freed outside the lock.
+    drop(gone);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
