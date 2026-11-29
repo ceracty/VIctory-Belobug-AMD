@@ -9,9 +9,10 @@
 #               of buffers and idle host lists. Slower in places; values can still be set with -More
 # -LowEnd       -LowMemory and more for 16 GB of RAM and 8 GB cards: textures at most 512 (256 near
 #               the card's budget) and let go sooner, the card kept under 85 % of its budget, title
-#               copies backing off when the PC's memory shared with the card runs short, the process
-#               heaps trimmed every 15 s, upload memory held to 1 GB. A blurrier picture; for PCs
-#               that page without it
+#               copies backing off when the PC's memory shared with the card runs short, upload
+#               memory held to 1 GB. A blurrier picture; for PCs that page without it.
+#               VICTORY_UPLOAD_BUDGET_MB, VICTORY_VRAM_LOW and VICTORY_HEAP_TRIM: at most two of them
+#               at once (with -More too) while they are untested in the game
 # -Console      series-x (the default) or series-s (the default with -LowMemory or -LowEnd)
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -66,14 +67,21 @@ if ($LowEnd) {
     # Copies of title memory and texture uploads back off as the PC's memory shared with the
     # card nears its budget (residency.rs).
     $settings.VICTORY_GPU_SHARED_PRESSURE = '1'
-    # Free memory in the process heaps given back every 15 s (heaptrim.rs).
-    $settings.VICTORY_HEAP_TRIM = '15'
+    # The process heaps' trims (heaptrim.rs, VICTORY_HEAP_TRIM) are left out: at most two of the
+    # three new cuts at once (below) while they are untested in the game; these two save the most.
     # Upload memory (upbudget.rs): 512 MB of staging blocks (fullest first, nearly empty ones
     # drained), 256 MB of idle send memory, 128 MB of idle list scratch.
     $settings.VICTORY_UPLOAD_BUDGET_MB = '1024'
 }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# The three low-memory cuts of 2026-11-29 were written apart and are not yet tried in the game:
+# at most two at once, so a failure points at a known pair. ('0' or empty is off for each.)
+$cuts = @('VICTORY_UPLOAD_BUDGET_MB', 'VICTORY_VRAM_LOW', 'VICTORY_HEAP_TRIM') |
+    Where-Object { $settings.Contains($_) -and "$($settings[$_])".Trim() -notin '', '0' }
+if ($cuts.Count -gt 2) {
+    Write-Host "$($cuts -join ', '): at most two of these at once. Leave one out."; exit 1
+}
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
