@@ -503,6 +503,8 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    #[cfg(windows)]
+    skipped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -538,7 +540,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if p.skipped {
+        return None;
+    }
+    make::ready(&p.host)
 }
 
 /// Host pipelines queued and not made yet.
@@ -552,9 +558,15 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+/// Shader hashes to omit at pipeline creation, so draws only read a flag.
+/// Ported from wardevsa/victory-pc-layer 9d37e4d (wardevsa)
+/// Release skip and host pipeline omission follow 92a744d (alex).
+/// The 2026-11-28 town run left out ray preparation with the builder off
+/// (list by Dathinel (victory-4gb) via codec-d/cool_fox).
+/// Launchers must leave this list unset when ray tracing is enabled:
+/// the builder and programs that read its structures need that work.
+#[cfg(windows)]
+fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
     value
         .split(',')
         .map(str::trim)
@@ -573,25 +585,14 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
-        return None;
-    }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+#[cfg(windows)]
+fn should_skip(shaders: &[Arc<Shader>], hashes: &std::collections::HashSet<String>) -> bool {
+    !hashes.is_empty() && shaders.iter().any(|shader| hashes.contains(&shader.hash))
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -602,9 +603,11 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+        if p.skipped {
+            Some("left out by VICTORY_SKIP_PIPELINES".to_owned())
+        } else {
+            make::missing(&p.host)
+        }
     };
     if let Some(why) = why {
         note_why(why);
@@ -649,11 +652,24 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
+    let skipped = {
+        static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+        should_skip(&shaders, HASHES.get_or_init(|| {
+            parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default())
+        }))
+    };
+    #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    #[cfg(windows)]
+    if skipped {
+        host.leave_out();
+    }
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    if !skipped {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -670,6 +686,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -878,14 +896,25 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
         assert_eq!(
-            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            ["0123456789abcdef", "0011223344556677"]
+            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677, 0123456789abcdef,"),
+            ["0123456789abcdef".to_owned(), "0011223344556677".to_owned()].into_iter().collect()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn any_matching_stage_sets_the_skip_flag() {
+        let shaders = [shader("vertex", &[1]), shader("pixel", &[2])];
+        let hashes = parse_skip_hashes(&shaders[1].hash);
+        assert!(should_skip(&shaders, &hashes));
+        assert!(!should_skip(&shaders[..1], &hashes));
+        assert!(!should_skip(&shaders, &Default::default()));
+        assert!(!is_skipped(std::ptr::null()));
     }
 
     use super::*;

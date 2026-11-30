@@ -106,6 +106,58 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    hashed: Option<HashStamp>,
+}
+
+/// The frame and the title-write count before a full hash was taken.
+/// Ported from wardevsa/victory-pc-layer b75687d (wardevsa)
+/// In the 2026-11-28 town run, hashing again at each submission read 278 MB
+/// a frame. With the switch on, writes the guard misses may show a frame
+/// later, while a step of ours that writes title memory makes the hash due.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HashStamp {
+    frame: std::num::NonZeroU64,
+    title_steps: u64,
+}
+
+impl HashStamp {
+    fn new(frame: u64, title_steps: u64) -> Option<Self> {
+        Some(Self { frame: std::num::NonZeroU64::new(frame.wrapping_add(1))?, title_steps })
+    }
+
+    fn after_write(self, previous: Option<Self>) -> bool {
+        previous.is_some_and(|stamp| stamp.frame == self.frame && stamp.title_steps != self.title_steps)
+    }
+}
+
+static TITLE_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_TEXTURE_ONCE_A_FRAME=1` enables reuse of a full hash in its frame.
+fn once_a_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE_A_FRAME").is_some_and(|v| v == "1"))
+}
+
+/// A submission step finished writing title memory.
+pub(crate) fn note_title_write() {
+    if once_a_frame() {
+        TITLE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_hash_reuse_ends_at_a_new_frame_or_title_write() {
+    let first = HashStamp::new(0, 0);
+    assert!(first.is_some());
+    assert!(first == HashStamp::new(0, 0));
+    let written = HashStamp::new(0, 1);
+    assert!(first != written);
+    assert!(written.unwrap().after_write(first));
+    let next = HashStamp::new(1, 1);
+    assert!(written != next);
+    assert!(!next.unwrap().after_write(written));
+    assert!(!first.unwrap().after_write(None));
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1276,6 +1328,7 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            last.hashed = None;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -1298,7 +1351,12 @@ impl Staging {
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
+        let stamp = once_a_frame().then(|| {
+            HashStamp::new(crate::frame::current(), TITLE_STEPS.load(std::sync::atomic::Ordering::Acquire))
+        }).flatten();
+        let after_write = stamp.is_some_and(|now| now.after_write(last.hashed));
         let mut blind = false;
+        let mut guarded_write = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
@@ -1316,11 +1374,17 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
+            if unwritten && !turn && !hot && !after_write {
                 return 0;
             }
             blind = unwritten;
+            guarded_write = !unwritten;
         }
+        if !guarded_write && stamp.is_some() && last.hashed == stamp {
+            return 0;
+        }
+        // Only remember a completed full hash. A failed read must be retried.
+        last.hashed = None;
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
@@ -1340,7 +1404,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked(last, size, stamp);
             };
             mapped
         } else {
@@ -1386,6 +1450,7 @@ impl Staging {
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
+                last.hashed = stamp;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -1404,6 +1469,7 @@ impl Staging {
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = digest(tiled);
+        last.hashed = stamp;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -1425,7 +1491,7 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, stamp: Option<HashStamp>) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -1440,6 +1506,7 @@ impl Staging {
             true
         });
         if read {
+            last.hashed = stamp;
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {

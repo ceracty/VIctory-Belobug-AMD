@@ -38,6 +38,8 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
+# Ray tracing needs the preparation passes in rt_work_off_hashes.txt.
+# Leave VICTORY_SKIP_PIPELINES unset when launching with ray tracing.
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($LowEnd) { $LowMemory = $true }
 if (-not $Console) { $Console = if ($LowMemory) { 'series-s' } else { 'series-x' } }

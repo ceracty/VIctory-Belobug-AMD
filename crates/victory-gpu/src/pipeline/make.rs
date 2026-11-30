@@ -71,6 +71,12 @@ impl Pending {
         }
     }
 
+    /// Before publication, finish a skipped pipeline without a host object.
+    /// The builder's synchronous make path also sees this completed result.
+    pub(super) fn leave_out(&self) {
+        let _ = self.made.set(None);
+    }
+
     pub(super) fn key(&self) -> &str {
         &self.key
     }
