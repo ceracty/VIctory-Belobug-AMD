@@ -559,7 +559,7 @@ fn record_clamp(
 fn stamp_clamp(l: &ID3D12GraphicsCommandList, stamp: bool) -> Option<crate::host::spans::Pass<'_>> {
     use crate::host::spans::{self, Pass, Work};
 
-    if !stamp || !spans::on() {
+    if !stamp || !spans::pass_on() {
         return None;
     }
     Pass::begin(crate::host::made_host()?, l, Work::Clamp)

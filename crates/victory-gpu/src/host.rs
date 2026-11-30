@@ -4804,7 +4804,7 @@ impl Host {
     /// last group. The submission's last signal covers both private lists.
     #[cfg(feature = "diagnostics")]
     fn card_passes_sent(&self, card: Option<&CardPlan>, value: u64) {
-        if spans::on()
+        if spans::pass_on()
             && let Some(card) = card
         {
             for (_, (_, list)) in &card.lists {

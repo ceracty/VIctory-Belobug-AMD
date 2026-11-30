@@ -70,6 +70,16 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
 }
 
+/// Whether our own passes are stamped too ([`Pass`], `VICTORY_PASS_TIMES=1`
+/// with `VICTORY_CARD_SPANS=1`). Apart from the stamps around submissions:
+/// a pair in the list around each pass, ~300 a frame. Run 2026-11-29 23:30
+/// measured them (~6.5 ms of ~70) and felt slower to play; once measured,
+/// they stay off.
+pub(crate) fn pass_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_PASS_TIMES").is_some_and(|v| v == "1"))
+}
+
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
 impl Host {
@@ -199,7 +209,7 @@ pub(super) fn line(frames: f64) -> Option<f64> {
         let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
         made.as_mut().and_then(Option::as_mut).and_then(|spans| submission_line(spans, frames))
     };
-    if on() {
+    if pass_on() {
         pass_line(frames);
     }
     working
@@ -351,7 +361,7 @@ impl<'a> Pass<'a> {
     /// The list is already open. Use the plain D3D list so adding stamps
     /// cannot flush or reclassify any of the recorder's barriers.
     pub(crate) fn begin(host: &Host, list: &'a ID3D12GraphicsCommandList, work: Work) -> Option<Self> {
-        if !on() {
+        if !pass_on() {
             return None;
         }
         let key = list_key(list)?;
@@ -392,7 +402,7 @@ impl Drop for Pass<'_> {
 /// Before sending a group of lists, mark their latest writers so the CPU
 /// cannot read their old samples while a new execution is in flight.
 pub(super) fn submitting(lists: &[Option<ID3D12CommandList>], fence: &ID3D12Fence, value: u64) {
-    if !on() {
+    if !pass_on() {
         return;
     }
     let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -414,7 +424,7 @@ pub(super) fn submitting(lists: &[Option<ID3D12CommandList>], fence: &ID3D12Fenc
 /// The card's private lists are recorded anew each time, and the named
 /// signal covers this recording's only execution.
 pub(super) fn sent_once(list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) {
-    if !on() {
+    if !pass_on() {
         return;
     }
     let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,7 +440,7 @@ pub(super) fn sent_once(list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, v
 /// A title list's recording is being discarded. A slot can be used again
 /// once no recording can name it and the last execution has been sampled.
 pub(super) fn discard(list: &ID3D12GraphicsCommandList) {
-    if !on() {
+    if !pass_on() {
         return;
     }
     let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
