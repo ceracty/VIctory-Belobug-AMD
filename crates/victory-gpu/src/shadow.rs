@@ -5904,9 +5904,28 @@ const SLAB_GRAIN: u64 = 256;
 pub(crate) const SLAB_LARGEST: u64 = 4096;
 const SLABS_MOST: u64 = 16 << 20;
 
-/// Bytes of slabs made, and of their parts in use.
+/// Bytes of slabs made, of their parts in use, and of slabs in the card's
+/// memory ([`slab_vram`]).
 static SLAB_MADE: AtomicU64 = AtomicU64::new(0);
 static SLAB_USED: AtomicU64 = AtomicU64::new(0);
+static SLAB_IN_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether slabs are made in the card's own memory that the CPU maps
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, `Host::mapped_card_buffer`) instead of the
+/// PC's (`VICTORY_SLAB_VRAM=1`).
+///
+/// Run 2026-11-29 22:04: the card itself works ~93 ms a frame (its own
+/// timestamps), so it is the limit now. A slab holds the parameter blocks of
+/// views shaders only read (the culling's constants, colour-bake blocks),
+/// read by many of the frame's draws and dispatches: in the PC's memory every
+/// read the card's caches miss crosses the bus. A copy on a slab is only
+/// written by the CPU (title memory copied in, a part zeroed) and never read
+/// by it, which is what such memory is for: the CPU's reads of it cross the
+/// bus a few bytes at a time.
+fn slab_vram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLAB_VRAM").is_some_and(|v| v == "1"))
+}
 
 /// A shared buffer cut into parts for [`exact`] copies, and the parts free
 /// in it (offset, bytes), in order and joined. Kept for the run.
@@ -5984,7 +6003,13 @@ fn slab_slice(shard: usize, len: u64) -> Option<SlabSlice> {
                 SLAB_MADE.fetch_sub(SLAB_BYTES, Ordering::Relaxed);
                 return None;
             }
-            let Some((buffer, data)) = host().and_then(|h| h.shared_buffer(SLAB_BYTES)) else {
+            // In the card's memory where it can be (`slab_vram`), else in the
+            // PC's.
+            let in_card = if slab_vram() { host().and_then(|h| h.mapped_card_buffer(SLAB_BYTES, false)) } else { None };
+            if in_card.is_some() {
+                SLAB_IN_CARD.fetch_add(SLAB_BYTES, Ordering::Relaxed);
+            }
+            let Some((buffer, data)) = in_card.or_else(|| host().and_then(|h| h.shared_buffer(SLAB_BYTES))) else {
                 SLAB_MADE.fetch_sub(SLAB_BYTES, Ordering::Relaxed);
                 return None;
             };
@@ -6269,13 +6294,14 @@ pub(crate) fn exact_line(frames: f64) {
              and made whole (no room), {:.1} on a slab replaced by a whole one (a writable view of the same bytes), \
              {:.1} read-only kept off slabs (writable views seen in their memory: {blocks} blocks of 64 KiB), \
              {:.1} writes declared on a slab copy left out; kept {kept_sliced} on slabs of {kept}; \
-             slabs {} KiB made, {} KiB of parts in use",
+             slabs {} KiB made ({} KiB in the card's memory, VICTORY_SLAB_VRAM), {} KiB of parts in use",
             slabbed as f64 / frames,
             no_room as f64 / frames,
             promoted as f64 / frames,
             kept_off as f64 / frames,
             writes as f64 / frames,
             SLAB_MADE.load(Ordering::Relaxed) >> 10,
+            SLAB_IN_CARD.load(Ordering::Relaxed) >> 10,
             SLAB_USED.load(Ordering::Relaxed) >> 10
         );
     }
