@@ -102,6 +102,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With [`exact_slab`]: the copy is a part of a bigger buffer shared
+    /// with others ([`Slab`]), from this byte of it on; given back to it
+    /// when the copy goes.
+    slice: Option<SlabSlice>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3186,7 +3190,16 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start
+            + self.place.as_ref().map_or(0, |place| place.1)
+            + self.slice.as_ref().map_or(0, |slice| slice.offset)
+    }
+
+    /// Whether the copy is a part of a buffer shared with others
+    /// ([`exact_slab`]): what holds it must hold the copy, not just the
+    /// buffer (whose references say nothing of this part).
+    pub(crate) fn sliced(&self) -> bool {
+        self.slice.is_some()
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -3253,6 +3266,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            slice: None,
         }
     }
 
@@ -3279,6 +3293,15 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            return;
+        }
+        // A copy on a slab is shown only by shader views (`exact`), which no
+        // shader writes through. A table that says unordered access for such
+        // a slot does not make it one; and a write declared on a part of a
+        // shared buffer would put the whole buffer among what is written
+        // (card steps, snapshots), neighbours and all.
+        if self.slice.is_some() {
+            EXACT_STATS[6].fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5781,10 +5804,179 @@ fn make_loose(
 ///
 /// In [`EXACT_SHARDS`] parts by start address with [`less_locks`], else all
 /// in the first.
+/// Keyed by (start, bytes): one copy of a range, whatever views show it, so
+/// that a shader reading it after another wrote it in the same submission
+/// reads what was written.
 #[allow(clippy::type_complexity)]
-static EXACT: [Mutex<(BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, usize)>; EXACT_SHARDS] =
+static EXACT: [Mutex<(BTreeMap<ExactKey, (Arc<Shadow>, u64)>, usize)>; EXACT_SHARDS] =
     [const { Mutex::new((BTreeMap::new(), 0)) }; EXACT_SHARDS];
 const EXACT_SHARDS: usize = 16;
+type ExactKey = (u64, u64);
+
+/// The 64 KiB blocks of title memory a view that shaders may write was
+/// made a copy of its own bytes in ([`exact`]): no copy there goes on a slab
+/// after that, since a writable view of its bytes may come any time and
+/// must share its copy.
+static WRITTEN_BLOCKS: RwLock<std::collections::BTreeSet<u64>> = RwLock::new(std::collections::BTreeSet::new());
+
+fn blocks(address: u64, len: u64) -> std::ops::RangeInclusive<u64> {
+    (address >> 16)..=((address + len.max(1) - 1) >> 16)
+}
+
+fn written_there(address: u64, len: u64) -> bool {
+    let set = WRITTEN_BLOCKS.read().unwrap_or_else(|e| e.into_inner());
+    !set.is_empty() && blocks(address, len).any(|b| set.contains(&b))
+}
+
+fn mark_written(address: u64, len: u64) {
+    if blocks(address, len).all(|b| WRITTEN_BLOCKS.read().unwrap_or_else(|e| e.into_inner()).contains(&b)) {
+        return;
+    }
+    let mut set = WRITTEN_BLOCKS.write().unwrap_or_else(|e| e.into_inner());
+    set.extend(blocks(address, len));
+}
+
+/// Whether the copies of single views' own bytes that shaders only read are
+/// made as parts of a few shared buffers ([`Slab`]) instead of a committed
+/// buffer each (`VICTORY_EXACT_SLAB=1`, with `VICTORY_LESS_LOCKS=1`).
+///
+/// Run 2026-11-29 20:57 (12 threads, `VICTORY_LESS_LOCKS=1`): with the
+/// copies' lock out of the way, ~21% of the list threads' samples waited in
+/// the NVIDIA driver's own lock, nearly all of it making (~500 a frame) and
+/// freeing those buffers. Each one, of 128 bytes to a few KiB, takes 64 KiB
+/// of the PC's memory (~4,000 kept: ~256 MB). Copies shaders may write stay
+/// whole buffers: a buffer has one state, which parts of it cannot share.
+pub(crate) fn exact_slab() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| less_locks() && std::env::var_os("VICTORY_EXACT_SLAB").is_some_and(|v| v == "1"))
+}
+
+/// The bytes of a [`Slab`], the step its parts are cut by (the alignment
+/// raw, structured and most typed views need of where they start), the
+/// largest copy put on one, and the most bytes of slabs made in all.
+const SLAB_BYTES: u64 = 1 << 20;
+const SLAB_GRAIN: u64 = 256;
+pub(crate) const SLAB_LARGEST: u64 = 4096;
+const SLABS_MOST: u64 = 16 << 20;
+
+/// Bytes of slabs made, and of their parts in use.
+static SLAB_MADE: AtomicU64 = AtomicU64::new(0);
+static SLAB_USED: AtomicU64 = AtomicU64::new(0);
+
+/// A shared buffer cut into parts for [`exact`] copies, and the parts free
+/// in it (offset, bytes), in order and joined. Kept for the run.
+struct Slab {
+    buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+    free: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Slab {
+    /// The first free part of at least `len` bytes, taken.
+    fn take(&self, len: u64) -> Option<u64> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let i = free.iter().position(|&(_, n)| n >= len)?;
+        let (at, n) = free[i];
+        if n == len {
+            free.remove(i);
+        } else {
+            free[i] = (at + len, n - len);
+        }
+        Some(at)
+    }
+
+    /// `[at, at + len)` free again, joined with free neighbours.
+    fn give(&self, at: u64, len: u64) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        slab_give(&mut free, at, len);
+    }
+}
+
+fn slab_give(free: &mut Vec<(u64, u64)>, at: u64, len: u64) {
+    let i = free.partition_point(|&(a, _)| a < at);
+    free.insert(i, (at, len));
+    if i + 1 < free.len() && free[i].0 + free[i].1 == free[i + 1].0 {
+        free[i].1 += free[i + 1].1;
+        free.remove(i + 1);
+    }
+    if i > 0 && free[i - 1].0 + free[i - 1].1 == free[i].0 {
+        free[i - 1].1 += free[i].1;
+        free.remove(i);
+    }
+}
+
+/// A part of a [`Slab`] a copy is made on; free again when the copy goes,
+/// which is after the last list and slot that used it let go of the copy
+/// (a list at its reset, a slot through `crate::host::retire`).
+pub(crate) struct SlabSlice {
+    slab: Arc<Slab>,
+    offset: u64,
+    len: u64,
+}
+
+impl Drop for SlabSlice {
+    fn drop(&mut self) {
+        self.slab.give(self.offset, self.len);
+        SLAB_USED.fetch_sub(self.len, Ordering::Relaxed);
+    }
+}
+
+/// The slabs of each part of [`EXACT`].
+static SLABS: [Mutex<Vec<Arc<Slab>>>; EXACT_SHARDS] = [const { Mutex::new(Vec::new()) }; EXACT_SHARDS];
+
+/// A part of `len` bytes (rounded up to [`SLAB_GRAIN`]) of a slab of part
+/// `shard`, made if none has room and the slabs are under [`SLABS_MOST`];
+/// zeroed, as a new buffer is.
+fn slab_slice(shard: usize, len: u64) -> Option<SlabSlice> {
+    let need = len.next_multiple_of(SLAB_GRAIN);
+    let mut slabs = SLABS[shard].lock().unwrap_or_else(|e| e.into_inner());
+    let found = slabs.iter().find_map(|s| s.take(need).map(|at| (s.clone(), at)));
+    let (slab, offset) = match found {
+        Some(found) => found,
+        None => {
+            if SLAB_MADE.fetch_add(SLAB_BYTES, Ordering::Relaxed) + SLAB_BYTES > SLABS_MOST {
+                SLAB_MADE.fetch_sub(SLAB_BYTES, Ordering::Relaxed);
+                return None;
+            }
+            let Some((buffer, data)) = host().and_then(|h| h.shared_buffer(SLAB_BYTES)) else {
+                SLAB_MADE.fetch_sub(SLAB_BYTES, Ordering::Relaxed);
+                return None;
+            };
+            crate::host::name(&buffer, || "title view copies (a slab)".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let slab = Arc::new(Slab { buffer, data: data as usize, gpu, free: Mutex::new(vec![(0, SLAB_BYTES)]) });
+            let offset = slab.take(need)?;
+            slabs.push(slab.clone());
+            (slab, offset)
+        }
+    };
+    drop(slabs);
+    SLAB_USED.fetch_add(need, Ordering::Relaxed);
+    // SAFETY: the part lies in the slab's mapping and is no one else's.
+    unsafe { std::ptr::write_bytes((slab.data + offset as usize) as *mut u8, 0, need as usize) };
+    Some(SlabSlice { slab, offset, len: need })
+}
+
+/// For tests elsewhere: a copy of nothing in particular on `buffer`.
+#[cfg(test)]
+pub(crate) fn test_copy(buffer: ID3D12Resource) -> Shadow {
+    Shadow::new(buffer, std::ptr::null_mut(), 0, 0x1000, 16)
+}
+
+impl Shadow {
+    /// A copy of `[start, start + len)` on a part of a slab. Views of it are
+    /// checked against the part's end (`width`), not the slab's.
+    fn on_slice(slice: SlabSlice, start: u64, len: u64) -> Shadow {
+        let data = (slice.slab.data + slice.offset as usize) as *mut u8;
+        let gpu = slice.slab.gpu + slice.offset;
+        let mut shadow = Shadow::new(slice.slab.buffer.clone(), data, gpu, start, len);
+        let _ = shadow.width.set(slice.offset + slice.len);
+        shadow.slice = Some(slice);
+        shadow
+    }
+}
 
 /// The askings for [`exact`] copies so far, all parts together.
 static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
@@ -5813,8 +6005,13 @@ fn exact_shard(address: u64) -> usize {
     (h >> 60) as usize % EXACT_SHARDS
 }
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: askings for such copies, copies made, made on
+/// a slab, meant for a slab but made whole (no room), copies on a slab
+/// replaced by a whole one because a view shaders may write asked for the
+/// same bytes, read-only views kept off slabs because writable ones were
+/// seen in their memory, and writes declared on a copy on a slab (left out:
+/// [`Shadow::gpu_writes`]).
+static EXACT_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5841,7 +6038,12 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// every [`MANY`] copies made, not at every one (2,981 were kept, each
 /// looked at, under the lock, for each of them): at most that many more idle
 /// ones (64 KiB of the PC's memory each at least) wait to go.
-pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+///
+/// `read_only`: the view is a shader view; `fits`: it can start where a part
+/// of a slab begins (`descriptor/host.rs` `view_home`). With [`exact_slab`]
+/// such a copy of up to [`SLAB_LARGEST`] bytes is made on a slab, unless a
+/// writable view was seen in its memory ([`WRITTEN_BLOCKS`]).
+pub(crate) fn exact(address: u64, len: u64, read_only: bool, fits: bool) -> Option<Arc<Shadow>> {
     /// Copies kept (all together) before the idle ones are looked for, and
     /// the askings an idle one stays for.
     const MANY: usize = 256;
@@ -5852,27 +6054,57 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let key = (address, len);
+    // A copy on a slab does not do for a view shaders may write: such a view
+    // gets a whole one in its place.
+    let will_do = |shadow: &Shadow| read_only || !shadow.sliced();
     // (With parts, each looks for its idle ones at a share of `MANY`, and
     // another part in turn is looked through with it: `exact_sweep_other`.)
     let split = less_locks();
     let many = if split { MANY / 4 } else { MANY };
-    let part = &EXACT[exact_shard(address)];
+    let shard = exact_shard(address);
+    let part = &EXACT[shard];
     {
         let mut guard = part.lock().unwrap_or_else(|e| e.into_inner());
         // (Counted under the lock, as with one map: a thread that waited
         // for it does not stamp the copy with an older asking.)
         let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some((shadow, used)) = guard.0.get_mut(&(address, len)) {
+        if let Some((shadow, used)) = guard.0.get_mut(&key)
+            && will_do(shadow)
+        {
             *used = (*used).max(now);
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
             return Some(shadow.clone());
         }
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut slab = false;
+    if exact_slab() {
+        if read_only {
+            slab = fits && len <= SLAB_LARGEST && !written_there(address, len);
+            if fits && len <= SLAB_LARGEST && !slab {
+                EXACT_STATS[5].fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            mark_written(address, len);
+        }
+    }
+    let sliced = if slab { slab_slice(shard, len) } else { None };
+    let shadow = match sliced {
+        Some(slice) => {
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            Arc::new(Shadow::on_slice(slice, address, len))
+        }
+        None => {
+            if slab {
+                EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+            crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Arc::new(Shadow::new(buffer, data, gpu, address, len))
+        }
+    };
     // With parts, the idle copies taken out are dropped once the lock is
     // open: dropping the last reference to a buffer is the driver freeing
     // it, and every list thread asking for such a view waited for that.
@@ -5882,14 +6114,20 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
     let (map, next_look) = &mut *guard;
     // Another thread made the same one meanwhile: theirs, as a list or a
-    // slot may hold it already (ours goes with its last reference).
-    if let Some((theirs, used)) = map.get_mut(&(address, len)) {
-        *used = (*used).max(now);
-        theirs.used.store(crate::host::moment(), Ordering::Relaxed);
-        let theirs = theirs.clone();
-        drop(guard);
-        drop(shadow);
-        return Some(theirs);
+    // slot may hold it already (ours goes with its last reference). A copy
+    // on a slab that a writable view asked for is replaced by ours, whole:
+    // the slots that show the old one hold it until they are made again.
+    if let Some((theirs, used)) = map.get_mut(&key) {
+        if will_do(theirs) {
+            *used = (*used).max(now);
+            theirs.used.store(crate::host::moment(), Ordering::Relaxed);
+            let theirs = theirs.clone();
+            drop(guard);
+            drop(shadow);
+            return Some(theirs);
+        }
+        EXACT_STATS[4].fetch_add(1, Ordering::Relaxed);
+        gone.push(theirs.clone());
     }
     let swept = map.len() >= (*next_look).max(many);
     if swept {
@@ -5904,7 +6142,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
         *next_look = map.len() + many;
     }
-    map.insert((address, len), (shadow.clone(), now));
+    map.insert(key, (shadow.clone(), now));
     drop(guard);
     drop(gone);
     if split && swept {
@@ -5921,11 +6159,15 @@ const EXACT_LATELY: u64 = 512;
 /// Takes the idle copies out of a part of [`EXACT`] into `gone`, to be
 /// dropped with its lock open (the age first: the reference count asks the
 /// driver).
-fn exact_idle(map: &mut BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, now: u64, gone: &mut Vec<Arc<Shadow>>) {
+///
+/// A copy on a slab is held by what uses it (a list, a slot) as the copy
+/// itself, so the map's being its only holder says no one does; its
+/// buffer's references are the slab's and say nothing.
+fn exact_idle(map: &mut BTreeMap<ExactKey, (Arc<Shadow>, u64)>, now: u64, gone: &mut Vec<Arc<Shadow>>) {
     map.retain(|_, (shadow, used)| {
         let keep = *used + EXACT_LATELY > now
             || Arc::strong_count(shadow) > 1
-            || crate::host::references(&shadow.buffer) > 1;
+            || (!shadow.sliced() && crate::host::references(&shadow.buffer) > 1);
         if !keep {
             gone.push(shadow.clone());
         }
@@ -5956,17 +6198,89 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, slabbed, no_room, promoted, kept_off, writes] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
-    let kept: usize = EXACT.iter().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).0.len()).sum();
+    let (mut kept, mut kept_sliced) = (0usize, 0usize);
+    for part in &EXACT {
+        let map = &part.lock().unwrap_or_else(|e| e.into_inner()).0;
+        kept += map.len();
+        if exact_slab() {
+            kept_sliced += map.values().filter(|(s, _)| s.sliced()).count();
+        }
+    }
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
         asked as f64 / frames,
         made as f64 / frames
     );
+    if exact_slab() {
+        let blocks = WRITTEN_BLOCKS.read().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::info!(
+            "copies of views' own bytes on slabs (VICTORY_EXACT_SLAB=1), per frame: {:.1} made on a slab, {:.1} meant for one \
+             and made whole (no room), {:.1} on a slab replaced by a whole one (a writable view of the same bytes), \
+             {:.1} read-only kept off slabs (writable views seen in their memory: {blocks} blocks of 64 KiB), \
+             {:.1} writes declared on a slab copy left out; kept {kept_sliced} on slabs of {kept}; \
+             slabs {} KiB made, {} KiB of parts in use",
+            slabbed as f64 / frames,
+            no_room as f64 / frames,
+            promoted as f64 / frames,
+            kept_off as f64 / frames,
+            writes as f64 / frames,
+            SLAB_MADE.load(Ordering::Relaxed) >> 10,
+            SLAB_USED.load(Ordering::Relaxed) >> 10
+        );
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::{blocks, exact, exact_slab, slab_give};
+
+    #[test]
+    fn a_range_marks_every_block_it_touches() {
+        assert_eq!(blocks(0x1_fff0, 32), 1..=2);
+        assert_eq!(blocks(0x2_0000, 4), 2..=2);
+    }
+
+    /// One copy of a range: a writable view's ask replaces a copy on a slab
+    /// with a whole one, which read-only views then share, and the memory
+    /// stays off slabs.
+    #[test]
+    fn a_writable_view_takes_the_range_off_the_slab() {
+        if !exact_slab() || crate::host::host().is_none() {
+            return; // VICTORY_LESS_LOCKS=1 VICTORY_EXACT_SLAB=1 and a host GPU
+        }
+        let memory = vec![0u64; 1 << 15];
+        let at = (memory.as_ptr() as u64).next_multiple_of(1 << 16) + 0x40;
+        let read = exact(at, 128, true, true).expect("a copy");
+        assert!(read.sliced());
+        assert!(std::sync::Arc::ptr_eq(&read, &exact(at, 128, true, true).unwrap()));
+        let written = exact(at, 128, false, false).expect("a copy");
+        assert!(!written.sliced());
+        assert!(std::sync::Arc::ptr_eq(&written, &exact(at, 128, true, true).unwrap()), "read-only views share it");
+        assert!(!exact(at + 0x100, 64, true, true).unwrap().sliced(), "the block is written now");
+    }
+
+    #[test]
+    fn freed_parts_join_their_free_neighbours() {
+        // Free: [0,256) and [768,1024); [256,512) and [512,768) in use.
+        let mut free = vec![(0, 256), (768, 256)];
+        slab_give(&mut free, 512, 256);
+        assert_eq!(free, vec![(0, 256), (512, 512)]);
+        slab_give(&mut free, 256, 256);
+        assert_eq!(free, vec![(0, 1024)], "the whole slab free again, in one part");
+    }
+
+    #[test]
+    fn a_freed_part_between_used_ones_stays_alone() {
+        let mut free = vec![(0, 256), (1024, 256)];
+        slab_give(&mut free, 512, 256);
+        assert_eq!(free, vec![(0, 256), (512, 256), (1024, 256)]);
+    }
 }
 
 #[cfg(test)]

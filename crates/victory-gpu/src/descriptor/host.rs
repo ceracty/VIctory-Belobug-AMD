@@ -169,7 +169,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Kept>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1373,11 +1373,17 @@ fn view_bytes() -> bool {
 
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
+///
+/// `read_only`: the view is a shader view (not unordered access). Such a
+/// copy may be a part of a shared buffer (`crate::shadow::exact_slab`) when
+/// a view can start on such a part ([`slab_fits`]). The descriptor's maker
+/// and the refresh pass the same, so they find the same copy.
 fn view_home(
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     start: u64,
     len: u64,
     (stride, raw, format): (u32, bool, u32),
+    read_only: bool,
 ) -> std::sync::Arc<crate::shadow::Shadow> {
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
@@ -1395,7 +1401,23 @@ fn view_home(
     if !off_elements(offset, stride, raw, element, has_raw_twins) {
         return shadow;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    crate::shadow::exact(start, len, read_only, slab_fits(len, stride, raw, element)).unwrap_or(shadow)
+}
+
+/// Whether a shader view of `len` bytes made on a copy of its own bytes can
+/// start where a part of a slab begins (a multiple of 256 bytes into the
+/// buffer), as [`buffer_srv`] makes it: raw (dwords), structured (made raw
+/// when its bytes are whole dwords, else counted in elements), or typed
+/// (counted in elements).
+fn slab_fits(len: u64, stride: u32, raw: bool, element: u64) -> bool {
+    const GRAIN: u64 = 256;
+    if raw {
+        true
+    } else if stride > 0 {
+        len.is_multiple_of(4) || GRAIN.is_multiple_of(u64::from(stride))
+    } else {
+        element > 0 && GRAIN.is_multiple_of(element)
+    }
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -1623,6 +1645,21 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         return DYNAMIC;
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// A heap let go while a list recorded with it may still run: the parts of
+/// slabs its slots show (`crate::shadow::exact_slab`) wait for the running
+/// submissions as a slot made again would ([`HostHeap::keep_held`]), not to
+/// be given to another copy while the card reads them.
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        for slot in &mut self.kept {
+            let held = slot.get_mut().unwrap_or_else(|e| e.into_inner());
+            if held.as_ref().is_some_and(|h| h.lease.is_some()) {
+                crate::host::retire(held.take());
+            }
+        }
+    }
 }
 
 impl HostHeap {
@@ -2259,7 +2296,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
-                self.keep(slot, kept);
+                self.keep_held(slot, kept);
                 remade += 1;
             }
         }
@@ -2483,7 +2520,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                self.keep_held(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -2800,7 +2837,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.keep(index, kept.flatten());
+        self.keep_held(index, kept.flatten());
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -2848,7 +2885,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_held(index, made.kept.clone());
             Some(made.listed)
         })
     }
@@ -2906,28 +2943,40 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_held(index, resource.map(Held::from));
+    }
+
+    /// [`HostHeap::keep`] of what a made view holds ([`Kept`]).
+    fn keep_held(&self, index: u32, held: Kept) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            // The same again (the same part of the same resource): nothing to
+            // retire. Two parts of one slab are not the same.
+            let same = match (slot.as_ref(), held.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same(b),
+                _ => false,
+            };
+            if same {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            std::mem::replace(&mut *slot, held)
         };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        // A running submission may still read the old resource (or part)
+        // through this slot.
+        match old {
+            Some(Held { resource, lease: None }) => crate::host::retire_resource(resource),
+            Some(old) => crate::host::retire(old),
+            None => {}
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        Some(self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.resource.clone())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -3408,7 +3457,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep_held(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -3720,6 +3769,9 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
+    // (As `make` makes it: `buffer_srv` for a shader view, `buffer_uav` for
+    // unordered access.)
+    let read_only = !matches!(view, View::Unordered(..) | View::Placed(true, ..));
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
@@ -3727,10 +3779,10 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        return Some((view_home(shadow, address, len, view_elements(view)?, read_only), address, len));
     }
     let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+    Some((view_home(shadow, address, len, view_elements(view)?, read_only), address, len))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -3752,7 +3804,41 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 }
 
 /// The host resource a slot made by [`make`] views, if any.
-type Kept = Option<ID3D12Resource>;
+type Kept = Option<Held>;
+
+/// What a slot holds of what it shows: the resource, and the copy itself
+/// when the copy is a part of a buffer shared with others
+/// (`crate::shadow::exact_slab`): the part is free again once nothing holds
+/// the copy, whatever holds the buffer.
+#[derive(Clone)]
+pub(crate) struct Held {
+    pub(crate) resource: ID3D12Resource,
+    lease: Option<std::sync::Arc<crate::shadow::Shadow>>,
+}
+
+impl From<ID3D12Resource> for Held {
+    fn from(resource: ID3D12Resource) -> Self {
+        Held { resource, lease: None }
+    }
+}
+
+impl Held {
+    /// What a buffer view made on `shadow` holds.
+    fn of(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Held {
+        Held { resource: shadow.buffer.clone(), lease: shadow.sliced().then(|| shadow.clone()) }
+    }
+
+    /// The same resource, and the same part of it.
+    fn same(&self, other: &Held) -> bool {
+        use windows::core::Interface;
+        self.resource.as_raw() == other.resource.as_raw()
+            && match (&self.lease, &other.lease) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
@@ -3890,10 +3976,12 @@ fn buffer_srv(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, true);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
-        // Its own bytes: it begins where they do.
-        (shadow, offset) = (home, 0);
+        // Its own bytes: it begins where they do (the buffer's first byte,
+        // or its part's on a slab: a multiple of 256, `slab_fits`).
+        offset = home.offset(start);
+        shadow = home;
         own.FirstElement = 0;
     }
     // A structured view as a raw view of the same bytes (see `raw_window`).
@@ -3975,7 +4063,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(Held::of(&shadow)))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -4006,7 +4094,7 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, false);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4099,7 +4187,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(Held::of(&shadow)))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -4321,7 +4409,7 @@ fn make_twinned(
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone().into()));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -4341,7 +4429,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some(Some(Held::of(&shadow)))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -4423,7 +4511,7 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some(Some(texture.clone().into()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -4485,7 +4573,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Some(texture.clone().into()))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -5103,6 +5191,40 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// A shader view on a part of a slab starts 256 bytes apart from the
+    /// next part: what it is made as must be able to start there.
+    #[test]
+    fn views_that_fit_a_slab_part() {
+        // Raw views count dwords.
+        assert!(slab_fits(128, 0, true, 0));
+        // Structured: made raw when the bytes are whole dwords (the culling's
+        // 456-byte constants), else counted in elements of a divisor of 256.
+        assert!(slab_fits(4 * 456, 456, false, 0));
+        assert!(slab_fits(6, 2, false, 0));
+        assert!(!slab_fits(6, 6, false, 0));
+        // Typed: elements that divide 256 bytes, not 12-byte ones.
+        assert!(slab_fits(64, 0, false, 16));
+        assert!(!slab_fits(48, 0, false, 12));
+        assert!(!slab_fits(48, 0, false, 0));
+    }
+
+    /// Two parts of one slab are not the same thing for a slot to hold.
+    #[test]
+    fn a_held_part_is_not_another_part_of_the_same_buffer() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Some((buffer, _)) = host.shared_buffer(1 << 16) else { return };
+        let plain = Held::from(buffer.clone());
+        assert!(plain.same(&Held::from(buffer.clone())));
+        let lease = std::sync::Arc::new(crate::shadow::test_copy(buffer.clone()));
+        let part = Held { resource: buffer.clone(), lease: Some(lease.clone()) };
+        let other = Held { resource: buffer.clone(), lease: Some(std::sync::Arc::new(crate::shadow::test_copy(buffer))) };
+        assert!(part.same(&part.clone()));
+        assert!(!part.same(&other));
+        assert!(!part.same(&plain));
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
@@ -5564,13 +5686,19 @@ mod tests {
         let width = |v: &View| {
             let made = make(v, at).expect("a view").expect("a buffer");
             // SAFETY: a live buffer.
-            unsafe { made.GetDesc() }.Width
+            unsafe { made.resource.GetDesc() }.Width
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
+            // The buffer may be a slab with other copies (`crate::shadow::exact_slab`).
+            assert!(width(&v) >= len.next_multiple_of(256));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
+            // What a view of it may reach: its own bytes, from where they start
+            // in the buffer (a multiple of 256: what `slab_fits` counts on).
+            assert_eq!(copy.width() - copy.offset(address), len.next_multiple_of(256));
+            assert!(copy.offset(address).is_multiple_of(256));
+            assert_eq!(make(&v, at).expect("a view").expect("a buffer").resource, copy.buffer);
         }
         // Register the backing range so the host copy starts at `start`,
         // independent of the loose memory window that contains the allocation.
@@ -5586,7 +5714,7 @@ mod tests {
         let made = made.expect("a view").expect("a buffer");
         let (copy, address, bytes) = refreshed.unwrap();
         assert_eq!((address, bytes), (start + 456, 3 * 456));
-        assert_eq!(made, copy.buffer, "the descriptor and refresh share a copy");
+        assert_eq!(made.resource, copy.buffer, "the descriptor and refresh share a copy");
         if victory_shader::emit::raw_views() == 0 {
             assert_eq!(copy.span(), (address, bytes));
             eprintln!("the structured slot without a raw twin uses a view-relative copy");
