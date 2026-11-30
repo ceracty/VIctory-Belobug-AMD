@@ -2119,6 +2119,21 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// What it cannot know: that the title wrote a value over the same value.
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
+/// Whether a refresh of memory that is neither write-watched nor guarded,
+/// whose copy is in the card's memory, compares title memory with the CPU's
+/// side dword by dword ([`send_changed`]) instead of copying it whole and
+/// sending it all up (`VICTORY_UNWATCHED_COMPARE=1`).
+///
+/// Run 2026-11-29 21:36: one 21 MB buffer of the title's (its C heap: private
+/// memory without write watching) was copied whole twice a frame, 42 MB and
+/// 7-8 ms a frame on the submitting thread, then sent up whole; shaders
+/// rewrite nearly all of it each frame and it comes back, so the CPU's side
+/// already holds what title memory holds where the title did not write.
+fn unwatched_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNWATCHED_COMPARE").is_some_and(|v| v == "1"))
+}
+
 fn send_changed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4108,6 +4123,29 @@ impl Shadow {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
+        // Memory nothing tells of writes to, with the copy in the card's
+        // memory: compared with the CPU's side, which holds what the card's
+        // side holds where no shader writes now (as `send_changed` does), so
+        // only what the title changed is stored and goes up.
+        if unwatched_compare()
+            && let Some(card) = self.card.as_ref()
+            && !crate::host::upcheck::on()
+        {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (from.max(start), to.min(end));
+            if from >= to {
+                return 0;
+            }
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let n = self.take_changed(card, from, to, true);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+                crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+            }
+            return n;
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
@@ -4356,16 +4394,23 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
         };
+        self.take_changed(card, from, to, known)
+    }
+
+    /// [`Shadow::take`] of a copy in the card's memory, dword by dword
+    /// ([`send_changed`]): only what title memory holds otherwise than the
+    /// CPU's side is stored there and goes up.
+    fn take_changed(&self, card: &Card, from: usize, to: usize, known: bool) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
