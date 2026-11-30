@@ -21,6 +21,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::HostList;
+#[cfg(feature = "diagnostics")]
+use crate::host::shader_times::{self, Kind as TimedKind, Stamp as ShaderStamp};
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
@@ -2876,8 +2878,18 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let commands = list.list.dispatching();
+        #[cfg(feature = "diagnostics")]
+        let stamp = shader_times::sampled()
+            .then(|| {
+                let groups = (u64::from(x) * u64::from(y)).saturating_mul(u64::from(z));
+                ShaderStamp::begin(&list.list, commands, Some(p), TimedKind::Dispatch, groups, 0)
+            })
+            .flatten();
         // SAFETY: an open list with everything set.
-        unsafe { list.list.dispatching().Dispatch(x, y, z) };
+        unsafe { commands.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        drop(stamp);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3292,8 +3304,17 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = shader_times::sampled()
+                        .then(|| {
+                            let p = crate::pipeline::host_pipeline(self.pipeline as This);
+                            ShaderStamp::begin(&list.list, &l6, p, TimedKind::Mesh, u64::from(x.min(65_535)), 0)
+                        })
+                        .flatten();
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    drop(stamp);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -3774,11 +3795,19 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let commands = self.draw_list(list);
+            #[cfg(feature = "diagnostics")]
+            let stamp = shader_times::sampled()
+                .then(|| {
+                    let p = crate::pipeline::host_pipeline(self.pipeline as This);
+                    let vertices = u64::from(count) * u64::from(instances);
+                    ShaderStamp::begin(&list.list, commands, p, TimedKind::Draw, vertices, u64::from(instances))
+                })
+                .flatten();
             // SAFETY: an open list with everything set.
-            unsafe {
-                self.draw_list(list)
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            unsafe { commands.DrawInstanced(count, instances, from, first_instance) };
+            #[cfg(feature = "diagnostics")]
+            drop(stamp);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -3879,11 +3908,19 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let commands = self.draw_list(list);
+            #[cfg(feature = "diagnostics")]
+            let stamp = shader_times::sampled()
+                .then(|| {
+                    let p = crate::pipeline::host_pipeline(self.pipeline as This);
+                    let indices = u64::from(indices) * u64::from(instances);
+                    ShaderStamp::begin(&list.list, commands, p, TimedKind::Draw, indices, u64::from(instances))
+                })
+                .flatten();
             // SAFETY: an open list with everything set.
-            unsafe {
-                self.draw_list(list)
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            unsafe { commands.DrawIndexedInstanced(indices, instances, first, base, first_instance) };
+            #[cfg(feature = "diagnostics")]
+            drop(stamp);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4179,10 +4216,14 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        let commands = if kind == DISPATCH || kind == MESH { list.list.dispatching() } else { &*list.list };
+        #[cfg(feature = "diagnostics")]
+        let stamp = shader_times::sampled()
+            .then(|| ShaderStamp::begin(&list.list, commands, Some(p), TimedKind::Indirect, u64::from(max), 0))
+            .flatten();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            let commands = if kind == DISPATCH || kind == MESH { list.list.dispatching() } else { &*list.list };
             commands.ExecuteIndirect(
                 signature,
                 max,
@@ -4192,6 +4233,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        drop(stamp);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4809,3 +4852,4 @@ mod record_hash_tests {
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
 }
+

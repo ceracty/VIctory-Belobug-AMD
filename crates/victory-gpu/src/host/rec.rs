@@ -42,6 +42,9 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    /// The COM identity, cached only on recordings with shader timestamps.
+    #[cfg(feature = "diagnostics")]
+    pub(super) shader_times_id: std::sync::atomic::AtomicUsize,
     /// Its allocator, or its lease on a shared one (`super::alloc`).
     lane: super::alloc::Lane,
     any: AtomicBool,
@@ -136,6 +139,8 @@ impl Rec {
         Self {
             list,
             lane,
+            #[cfg(feature = "diagnostics")]
+            shader_times_id: std::sync::atomic::AtomicUsize::new(0),
             any: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
             global: AtomicBool::new(false),
@@ -225,6 +230,25 @@ impl Rec {
         self.emit_global(Emit::Finish);
     }
 
+    /// The title commands have all been recorded and the list is about to
+    /// close. Use the underlying list without asking the barrier recorder
+    /// to classify the timestamp resolve as a title access.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn resolve_shader_times(&self) {
+        let id = self.shader_times_id.load(Relaxed);
+        if id != 0 {
+            super::shader_times::closing(id, &self.list);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn discard_shader_times(&self) {
+        let id = self.shader_times_id.swap(0, Relaxed);
+        if id != 0 {
+            super::shader_times::discard(id);
+        }
+    }
+
     /// The list, with what is held recorded first.
     fn ready(&self) -> &ID3D12GraphicsCommandList {
         if self.any.load(Relaxed) {
@@ -268,6 +292,8 @@ impl Rec {
         unsafe { self.lane.reset(&self.list) }?;
         #[cfg(feature = "diagnostics")]
         super::spans::discard(&self.list);
+        #[cfg(feature = "diagnostics")]
+        self.discard_shader_times();
         Ok(())
     }
 
@@ -334,6 +360,7 @@ impl Rec {
 impl Drop for Rec {
     fn drop(&mut self) {
         super::spans::discard(&self.list);
+        self.discard_shader_times();
     }
 }
 

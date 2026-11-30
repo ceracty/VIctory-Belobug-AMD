@@ -183,7 +183,7 @@ pub(crate) fn viewport(width: u32, height: u32) {
 
 /// For the frame-rate line: what the stamps read since the last one say, per
 /// frame (they are of some [`SPANS`] submissions ago).
-pub(super) fn line(frames: f64) {
+pub(super) fn line(frames: f64) -> Option<f64> {
     {
         let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 > 0 {
@@ -195,18 +195,17 @@ pub(super) fn line(frames: f64) {
         }
         (s.0, s.1) = (0, 0);
     }
-    {
+    let working = {
         let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Some(spans)) = made.as_mut() {
-            submission_line(spans, frames);
-        }
-    }
+        made.as_mut().and_then(Option::as_mut).and_then(|spans| submission_line(spans, frames))
+    };
     if on() {
         pass_line(frames);
     }
+    working
 }
 
-fn submission_line(spans: &mut Spans, frames: f64) {
+fn submission_line(spans: &mut Spans, frames: f64) -> Option<f64> {
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
@@ -217,6 +216,7 @@ fn submission_line(spans: &mut Spans, frames: f64) {
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms
     );
+    (s.count != 0).then(|| ms(s.busy))
 }
 
 /// The translator's passes on the drawing queue, in the order shown on
@@ -259,7 +259,7 @@ static PASSES: Mutex<Option<Option<Passes>>> = Mutex::new(None);
 
 /// A recording is seen through the graphics interface when stamped and
 /// the command-list interface when submitted. Use its COM identity.
-fn list_key(list: &impl Interface) -> Option<usize> {
+pub(super) fn list_key(list: &impl Interface) -> Option<usize> {
     list.cast::<IUnknown>().ok().map(|id| id.as_raw() as usize)
 }
 

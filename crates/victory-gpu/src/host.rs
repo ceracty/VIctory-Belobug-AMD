@@ -838,7 +838,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -846,6 +846,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    (ms - idle).clamp(0.0, ms)
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -3924,6 +3925,8 @@ mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod shader_times;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -6042,6 +6045,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        #[cfg(feature = "diagnostics")]
+        let shader_stamps = shader_times::on()
+            && runs.iter().any(|list| list.list.shader_times_id.load(Ordering::Relaxed) != 0);
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -6053,6 +6059,10 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             #[cfg(feature = "diagnostics")]
             spans::submitting(&lists, &self.fence, *submitted);
+            #[cfg(feature = "diagnostics")]
+            if shader_stamps {
+                shader_times::submitting(&lists, &self.fence, *submitted);
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6118,6 +6128,10 @@ impl Host {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             spans::submitting(group, &self.fence, *submitted);
+            #[cfg(feature = "diagnostics")]
+            if shader_stamps {
+                shader_times::submitting(group, &self.fence, *submitted);
+            }
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -6645,6 +6659,8 @@ impl HostList {
         }
         // A title barrier still held goes before the close (`rec::lazy_on`).
         self.list.finish();
+        #[cfg(feature = "diagnostics")]
+        self.list.resolve_shader_times();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -9409,6 +9425,8 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
+        shader_times::presented();
+        #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
@@ -9463,11 +9481,11 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
-            card_clock_line(frames, ms);
+            let _card_working = card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
-            spans::line(frames);
+            shader_times::line(frames, _card_working, spans::line(frames));
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

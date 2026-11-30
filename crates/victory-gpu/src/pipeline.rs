@@ -152,6 +152,41 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// The translation's existing effects, and the native instructions
+    /// behind it. Read these only for shaders that reach a timing report.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn timing_details(&self, key: &str) {
+        use victory_shader::gfx10::{Encoding, decode};
+
+        let Some(t) = self.translated.get().and_then(Option::as_ref) else { return };
+        let native = self.programs().filter(|programs| !programs.is_empty());
+        let decoded = native.as_ref().and_then(|programs| {
+            programs.iter().map(|p| decode(&p.code).ok()).collect::<Option<Vec<_>>>()
+        });
+        let native_instructions = decoded.as_ref().map(|code| code.iter().map(Vec::len).sum::<usize>());
+        let flat_global_fault_notes = decoded.as_ref().map(|code| {
+            code.iter().flatten().any(|i| matches!(i.encoding, Encoding::Flat | Encoding::Global))
+        });
+        let native_wave_sizes = native.as_ref().map(|programs| {
+            let mut sizes = Vec::new();
+            for program in programs {
+                let size = if program.wave64 { 64 } else { 32 };
+                if !sizes.contains(&size) {
+                    sizes.push(size);
+                }
+            }
+            sizes
+        });
+        let dxil = std::env::var_os("VICTORY_SHADER_SAVE").map(|dir| {
+            std::path::PathBuf::from(dir).join(format!("{}.{}.dxil", self.hash, self.stage))
+        });
+        tracing::info!(
+            "shader times (VICTORY_SHADER_TIMES): key={key}, stage={}, hash={}, dxil_bytes={}, native_instructions={native_instructions:?}, native_wave_sizes={native_wave_sizes:?}, flat_global_fault_notes={flat_global_fault_notes:?}, writes_views={}, stores_buffers={}, stores_by_address={}, raw_root_srvs={}, raw_root_uavs={}, root_indexed_views={}, dxil_dump={dxil:?}",
+            self.stage, self.hash, t.host.dxil.len(), t.writes_views, t.stores, t.stores_by_address,
+            t.host.root_srvs.len(), t.host.root_uavs.len(), t.host.root_indexed_views.len()
+        );
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -835,6 +870,8 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    #[cfg(feature = "diagnostics")]
+    crate::host::shader_times::finish();
     library::save(true);
     known::flush();
 }
