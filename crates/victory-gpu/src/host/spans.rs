@@ -28,6 +28,43 @@ pub(super) struct Spans {
     ticks_per_ms: f64,
     next: usize,
     sums: Sums,
+    queues: [TitleQueue; SPANS],
+    by_queue: [(u64, u64); 5],
+}
+
+/// The title lists between a pair of stamps (2026-11-30).
+#[derive(Clone, Copy, PartialEq)]
+enum TitleQueue {
+    Graphics,
+    Compute,
+    Copy,
+    Mixed,
+    Ours,
+}
+
+impl TitleQueue {
+    /// Empty parts left by detaching lists do not contribute a queue kind.
+    fn of(parts: &[usize], kinds: &[u32], runs: usize) -> Self {
+        let ends = parts.iter().copied().chain([runs]);
+        let mut first = 0;
+        let mut title = None;
+        for (&kind, end) in kinds.iter().zip(ends) {
+            if end > first {
+                if title.is_some_and(|previous| previous != kind) {
+                    return Self::Mixed;
+                }
+                title = Some(kind);
+            }
+            first = end;
+        }
+        match title {
+            Some(0) => Self::Graphics,
+            Some(2) => Self::Compute,
+            Some(3) => Self::Copy,
+            Some(_) => Self::Mixed,
+            None => Self::Ours,
+        }
+    }
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
@@ -85,7 +122,7 @@ static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
-    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+    pub(super) fn span_lists(&self, parts: &[usize], kinds: &[u32], runs: usize) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
@@ -109,7 +146,12 @@ impl Host {
             at.add(1).write_volatile(0);
             read
         };
+        let before = spans.sums;
         spans.sums.add(start, end);
+        let (ticks, count) = &mut spans.by_queue[spans.queues[i] as usize];
+        *ticks += spans.sums.busy - before.busy;
+        *count += spans.sums.count - before.count;
+        spans.queues[i] = TitleQueue::of(parts, kinds, runs);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -151,9 +193,52 @@ impl Host {
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 sums: Sums::default(),
+                queues: [TitleQueue::Ours; SPANS],
+                by_queue: [(0, 0); 5],
             })
         }
     }
+}
+
+static QUEUE_WAITS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// A title queue Wait whose value was still ahead on entry, and whether
+/// it was put in the queue's line to hold later work (2026-11-30).
+pub(crate) fn queue_wait(unmet: bool, queued: bool) {
+    if unmet && on() {
+        let mut waits = QUEUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.0 += 1;
+        waits.1 += u64::from(queued);
+    }
+}
+
+/// The title queue totals over the same frames as the FPS log (2026-11-30).
+pub(super) fn queue_line(frames: f64) -> String {
+    if !on() {
+        return String::new();
+    }
+    let mut line = {
+        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        made.as_mut().and_then(Option::as_mut).map_or_else(String::new, |spans| {
+            let [(graphics, ng), (compute, nc), (copy, np), (mixed, nm), (ours, _)] =
+                std::mem::take(&mut spans.by_queue)
+                    .map(|(ticks, count)| (ticks as f64 / spans.ticks_per_ms / frames, count as f64 / frames));
+            format!(
+                "; the card's own stamps by title queue per frame: graphics {graphics:.1} ms in {ng:.1} submissions, \
+                 compute {compute:.1} ms in {nc:.1}, copy {copy:.1} ms in {np:.1}, \
+                 mixed {mixed:.1} ms in {nm:.1} (several kinds in one submission), ours only {ours:.1} ms"
+            )
+        })
+    };
+    let (unmet, held) = std::mem::take(&mut *QUEUE_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    use std::fmt::Write;
+    let _ = write!(
+        line,
+        "; cross-queue waits not already met per frame: {:.1}, of them held {:.1}",
+        unmet as f64 / frames,
+        held as f64 / frames
+    );
+    line
 }
 
 /// The GPU timestamps the title was given since the last frame-rate line:
@@ -474,7 +559,15 @@ fn pass_line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::Sums;
+    use super::{Sums, TitleQueue};
+
+    #[test]
+    fn only_parts_with_lists_contribute_to_the_stamped_queue() {
+        assert!(TitleQueue::of(&[1], &[0, 2], 2) == TitleQueue::Mixed);
+        assert!(TitleQueue::of(&[1], &[2, 2], 2) == TitleQueue::Compute);
+        assert!(TitleQueue::of(&[0, 1], &[0, 3, 2], 1) == TitleQueue::Copy);
+        assert!(TitleQueue::of(&[], &[], 1) == TitleQueue::Ours);
+    }
 
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {

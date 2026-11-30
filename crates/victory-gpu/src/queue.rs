@@ -162,7 +162,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
+        host.execute_late(taken, order, queue(this).kind);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -327,8 +327,8 @@ pub(crate) fn release_held(all: bool) {
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one released is taken off the list.
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let queued = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&queued.held);
             loop {
                 match held.first() {
                     None => break,
@@ -383,7 +383,7 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            host.execute_late(lists, order);
+                            host.execute_late(lists, order, queued.kind);
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -774,17 +774,22 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         if behind::on() && waits() {
-            behind::wait(this, fence, value);
+            let _queued = behind::wait(this, fence, value);
+            #[cfg(feature = "diagnostics")]
+            crate::host::spans::queue_wait(now < value, _queued);
             return S_OK;
         }
-        let behind = {
+        let (behind, queued) = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
-            if behind && waits() {
+            let queued = behind && waits();
+            if queued {
                 held.push(Held::Wait(fence as usize, value));
             }
-            behind
+            (behind, queued)
         };
+        #[cfg(feature = "diagnostics")]
+        crate::host::spans::queue_wait(now < value, queued);
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -797,7 +802,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 );
             }
         }
-        if behind && waits() {
+        if queued {
             {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
