@@ -542,10 +542,16 @@ pub(crate) fn release_bar(size: u64) {
     WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
 }
 
+/// Whether the card has room for `growth` more bytes of sparse windows in
+/// its own memory, by the same line as [`window_mapped_for`]'s dense ones.
+///
+/// The host's memory pressure is not asked: tiles in the card's memory are
+/// what takes windows out of the PC's memory. Run 2026-11-30 09:17 asked
+/// it; the PC was under pressure from the eighth second on and never left
+/// it, so the pool stopped at its first 64 MiB heap (20 windows in the
+/// card's memory, where whole ones had been 360) and the rest went to the
+/// PC's memory, which grew from 4.7 to 6.1 GB of the card's use of it.
 pub(crate) fn sparse_bar_room(host: &Host, growth: u64) -> bool {
-    if growth != 0 && crate::residency::pressured() {
-        return false;
-    }
     let limit = if crate::lowvram::on() {
         80.min(crate::lowvram::line())
     } else {
