@@ -68,10 +68,8 @@ pub(crate) fn probe_level() -> u8 {
 /// is a buffer placed over it ([`place_for`]). 2: title buffers too,
 /// except the big ones in the card's memory.
 ///
-/// Stage 1 also covers windows backed by one contiguous run of a
-/// committed page-pool section (`VICTORY_POOL_COMMITTED=1` on Windows).
-/// The heap is the section. Remapping invalidates the cached window,
-/// while existing users retain the resource at its original offset.
+/// The 2026-11-30 paging investigation removed whole-section heaps from
+/// this path. A small window must never pin the entire page pool.
 ///
 /// What it assumes, for 2: nothing reads title memory that a submission
 /// not yet run writes through such a buffer. With every submission waited
@@ -104,6 +102,30 @@ fn most() -> u64 {
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Charge aligned heap bytes before asking the driver. The charge follows
+/// the owning shadow through retirement and is refunded if creation fails.
+pub(crate) struct HeapCharge {
+    used: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl HeapCharge {
+    fn take(used: &'static AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            old.checked_add(bytes).filter(|&new| new <= limit)
+        }).ok()?;
+        Some(Self { used, bytes })
+    }
+}
+
+impl Drop for HeapCharge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
@@ -112,47 +134,34 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    pub(crate) charge: Option<HeapCharge>,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
 /// with nothing if the memory is not private memory committed whole
 /// (nothing was asked of the host), with the host's error if it refused.
-pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
+    let Some(charge) = HeapCharge::take(&HEAP_BYTES, bytes, most()) else {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        return Err(None);
+    };
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
-    place_backing(device, heap, start - at, bytes, 0).map_err(Some)
-}
-
-fn place_backing(device: &ID3D12Device, heap: ID3D12Heap, bias: u64, bytes: u64, offset: u64) -> windows::core::Result<Placed> {
-    let buffer = place(device, &heap, offset, bytes)?;
+    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    let bias = start - at;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
-    Ok(Placed { buffer, heap, gpu, bias })
+    Ok(Placed { buffer, heap, gpu, bias, charge: Some(charge) })
 }
 
-fn place_run(device: &ID3D12Device, views: &Views, handle: usize, offset: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
-    let section = views.sections.iter().find(|s| s.handle == handle && s.committed).ok_or(None)?;
-    let alignment = K64 as u64;
-    let bias = offset % alignment;
-    let at = offset - bias;
-    let bytes = (bias + len.max(1)).next_multiple_of(alignment);
-    if at + bytes > section.bytes {
-        return Err(None);
-    }
-    // The views read lock keeps the runtime from closing the handle here.
-    let heap = section.heap.get_or_init(|| open(device, From::Section(handle))).clone().map_err(Some)?;
-    place_backing(device, heap, bias, bytes, at).map_err(Some)
-}
-
-fn place_title(device: &ID3D12Device, start: u64, len: u64, window: bool) -> Result<Placed, Option<windows::core::Error>> {
+fn place_title(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let v = views();
     match cover_in(&v.views, start as usize, len as usize) {
-        Cover::Run(handle, offset) if window => place_run(device, &v, handle, offset, len),
         Cover::None => place_part(device, start, len),
         _ => Err(None),
     }
@@ -165,12 +174,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+    if HEAP_BYTES.load(Ordering::Relaxed) >= most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let host = crate::host::host()?;
-    match place_title(&host.device, start, len, window) {
+    match place_title(&host.device, start, len) {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
@@ -297,7 +306,6 @@ struct Section {
     handle: usize,
     bytes: u64,
     committed: bool,
-    heap: std::sync::OnceLock<windows::core::Result<ID3D12Heap>>,
 }
 
 struct Views {
@@ -343,7 +351,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
-    v.sections.push(Section { handle: section, bytes, committed, heap: std::sync::OnceLock::new() });
+    v.sections.push(Section { handle: section, bytes, committed });
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -1291,6 +1299,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
+    tick_census();
     if level() > 0 {
         say();
     }
@@ -1337,9 +1346,83 @@ pub(crate) fn tick() {
     }
 }
 
+fn tick_census() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_INPLACE_CENSUS").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let age = now.saturating_sub(*START.get_or_init(|| now));
+    for (bit, seconds) in [(1, 30), (2, 150)] {
+        if age >= seconds * 1000 && DONE.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            std::thread::spawn(move || shared_window_census(seconds));
+        }
+    }
+}
+
+/// The 2026-11-30 paging investigation needs both what the copies cost
+/// and how many section bytes they cover. Aliases can count more than
+/// once in the former, so union the offsets separately for each section.
+fn shared_window_census(seconds: u64) {
+    let spans = crate::shadow::shared_window_spans();
+    let mapping = crate::watch::title_memory_reading();
+    let v = views();
+    let mut backing = [0u64; 4];
+    let mut offsets: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
+    for &(start, len) in &spans {
+        let (start, end) = (start as usize, (start + len) as usize);
+        let kind = match cover_in(&v.views, start, end - start) {
+            Cover::Run(..) if crate::port::committed(start, end - start) => 0,
+            Cover::Scattered if crate::port::committed(start, end - start) => 1,
+            Cover::None if crate::port::committed_kind(start, end - start, Some(mem::MEM_PRIVATE)) => 2,
+            _ => 3,
+        };
+        backing[kind] += len;
+        let first = v.views.range(..=start).next_back().map_or(start, |(&first, _)| first);
+        for (&at, &(bytes, section, offset)) in v.views.range(first..end) {
+            let from = at.max(start);
+            let to = (at + bytes).min(end);
+            if from < to {
+                offsets.entry(section).or_default().push((offset + (from - at) as u64, offset + (to - at) as u64));
+            }
+        }
+    }
+    drop(v);
+    drop(mapping);
+    let coverage: u64 = offsets.values_mut().map(|ranges| {
+        ranges.sort_unstable();
+        let mut end = 0;
+        ranges.iter().map(|&(from, to)| {
+            let added = to.saturating_sub(from.max(end));
+            end = end.max(to);
+            added
+        }).sum::<u64>()
+    }).sum();
+    tracing::info!(
+        "in place census ({seconds}s): {} shared-buffer windows, capacity {} bytes; contiguous section {} bytes, scattered section {} bytes, private committed {} bytes, mixed/hole/unknown {} bytes; deduplicated section-offset coverage {coverage} bytes",
+        spans.len(), backing.iter().sum::<u64>(), backing[0], backing[1], backing[2], backing[3]
+    );
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_cap_counts_each_heap_until_its_charge_is_dropped() {
+        static USED: AtomicU64 = AtomicU64::new(0);
+        let first = HeapCharge::take(&USED, 64, 128).unwrap();
+        let second = HeapCharge::take(&USED, 64, 128).unwrap();
+        assert!(HeapCharge::take(&USED, 1, 128).is_none());
+        assert!(HeapCharge::take(&USED, u64::MAX, u64::MAX).is_none());
+        drop(first);
+        assert!(HeapCharge::take(&USED, 65, 128).is_none());
+        assert!(HeapCharge::take(&USED, 64, 128).is_some());
+        drop(second);
+        assert_eq!(USED.load(Ordering::Relaxed), 0);
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
@@ -1579,7 +1662,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn warp_page_pool_window_follows_the_section_offset_after_remap() {
+    fn warp_legacy_in_place_rejects_page_pool_windows() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1605,29 +1688,10 @@ pub(crate) mod tests {
                 view
             };
             let view = map(2 * K64);
-            title_memory_section(section, (8 * K64) as u64, false);
-            assert!(matches!(place_title(&device, start, size as u64, true), Err(None)));
-            title_memory_section(section, (8 * K64) as u64, true);
-            assert!(matches!(place_title(&device, start, size as u64, false), Err(None)));
-            assert!(matches!(place_title(&device, start, len as u64, true), Err(None)));
-            let first = place_title(&device, start, size as u64, true).unwrap();
-            assert_eq!(first.bias, bias as u64);
-            assert_eq!(first.gpu, first.buffer.GetGPUVirtualAddress() + first.bias);
-            let mut rig = Rig::new(&device).unwrap();
-            fill(start as *mut u8, size, 7);
-            assert!(same(start as *const u8, &rig.fetch(&first.buffer, first.bias, size).unwrap()));
-            crate::title_memory_unmapping(at, len);
-            assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
-
-            let view = map(5 * K64);
-            let second = place_title(&device, start, size as u64, true).unwrap();
-            assert_eq!(first.heap, second.heap);
-            rig.store(&first.buffer, first.bias, &[0xa5; 64]).unwrap();
-            assert!(same(start as *const u8, &[0; 64]));
-            rig.store(&second.buffer, second.bias, &[0x5a; 64]).unwrap();
-            assert!(same(start as *const u8, &[0x5a; 64]));
-            assert_eq!(rig.fetch(&first.buffer, first.bias, 64).unwrap(), [0xa5; 64]);
-
+            for committed in [false, true] {
+                title_memory_section(section, (8 * K64) as u64, committed);
+                assert!(matches!(place_title(&device, start, size as u64), Err(None)));
+            }
             crate::title_memory_unmapping(at, len);
             assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
             title_memory_section_gone(section);

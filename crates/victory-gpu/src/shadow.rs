@@ -106,6 +106,7 @@ pub(crate) struct Shadow {
     /// with others ([`Slab`]), from this byte of it on; given back to it
     /// when the copy goes.
     slice: Option<SlabSlice>,
+    heap_charge: Option<crate::inplace::HeapCharge>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3203,6 +3204,10 @@ impl Shadow {
         self.place.is_some()
     }
 
+    pub(crate) fn owns_heap_charge(&self) -> bool {
+        self.heap_charge.is_some()
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start
@@ -3231,6 +3236,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.heap_charge = placed.charge;
         shadow
     }
 
@@ -3281,6 +3287,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            heap_charge: None,
             slice: None,
         }
     }
@@ -5272,6 +5279,12 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
+}
+
+/// Shared-buffer capacity, including the CPU side of two-sided windows.
+pub(crate) fn shared_window_spans() -> Vec<(u64, u64)> {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    loose.iter().filter(|(_, s)| !s.mapped && s.place.is_none()).map(|(&span, _)| span).collect()
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

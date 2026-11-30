@@ -164,7 +164,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, charge: None })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -226,13 +226,22 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
 }
 
 /// Whether every page of `[at, at + len)` is committed.
-fn committed(at: usize, len: usize) -> bool {
+pub(crate) fn committed(at: usize, len: usize) -> bool {
+    committed_kind(at, len, None)
+}
+
+/// A guarded page is still committed. Census queries must neither touch
+/// the bytes nor mistake a write-watch protection for a backing change.
+pub(crate) fn committed_kind(at: usize, len: usize, kind: Option<mem::PAGE_TYPE>) -> bool {
     let mut here = at;
     while here < at + len {
         // SAFETY: plain data filled in by the query.
         let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != mem::MEM_COMMIT {
+        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0
+            || info.State != mem::MEM_COMMIT
+            || kind.is_some_and(|kind| info.Type != kind)
+        {
             return false;
         }
         here = (info.BaseAddress as usize).saturating_add(info.RegionSize);

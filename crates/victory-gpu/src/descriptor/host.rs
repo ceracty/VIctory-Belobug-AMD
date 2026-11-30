@@ -3825,7 +3825,7 @@ impl From<ID3D12Resource> for Held {
 impl Held {
     /// What a buffer view made on `shadow` holds.
     fn of(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Held {
-        Held { resource: shadow.buffer.clone(), lease: shadow.sliced().then(|| shadow.clone()) }
+        Held { resource: shadow.buffer.clone(), lease: (shadow.sliced() || shadow.owns_heap_charge()).then(|| shadow.clone()) }
     }
 
     /// The same resource, and the same part of it.
