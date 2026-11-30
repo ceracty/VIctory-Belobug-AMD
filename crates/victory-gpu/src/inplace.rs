@@ -276,7 +276,7 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
     }
 }
 
-fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub(crate) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1511,11 +1511,10 @@ pub(crate) mod tests {
 
     /// Isolate the 2026-11-30 sparse-window backing experiment from the
     /// host queue and its live descriptors. CPU writes through a placed
-    /// alias must reach the reserved buffer, with the next tile still NULL.
+    /// alias must reach the reserved buffer before and after the second
+    /// title tile is committed and added to the same resource.
     #[test]
     fn warp_sparse_buffer_reads_a_cpu_written_tile_and_a_null_tile() {
-        use std::mem::ManuallyDrop;
-
         struct TitleMemory(*mut std::ffi::c_void);
         impl Drop for TitleMemory {
             fn drop(&mut self) {
@@ -1530,8 +1529,8 @@ pub(crate) mod tests {
             return;
         };
         // SAFETY: this device, queue, heap and both buffers belong to the
-        // test. Only the first tile overlaps, and the CPU writes before
-        // the GPU uses either resource. Rig waits before we release them.
+        // test. The CPU fills each tile before mapping it. Rig waits
+        // for the fetches before we release the resources.
         unsafe {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
             device.CheckFeatureSupport(
@@ -1569,7 +1568,7 @@ pub(crate) mod tests {
             let heap: ID3D12Heap = {
                 let mut heap = None;
                 device.CreateHeap(&D3D12_HEAP_DESC {
-                    SizeInBytes: K64 as u64,
+                    SizeInBytes: (2 * K64) as u64,
                     Properties: D3D12_HEAP_PROPERTIES {
                         Type: D3D12_HEAP_TYPE_CUSTOM,
                         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -1584,7 +1583,7 @@ pub(crate) mod tests {
             };
             let mut placed: Option<ID3D12Resource> = None;
             device.CreatePlacedResource(
-                &heap, 0, &buffer_desc(K64 as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                &heap, 0, &buffer_desc((2 * K64) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                 D3D12_RESOURCE_STATE_COMMON, None, &mut placed,
             ).unwrap();
             let placed = placed.unwrap();
@@ -1593,34 +1592,20 @@ pub(crate) mod tests {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.cast::<u8>(), K64);
 
             let mut rig = Rig::new(&device).unwrap();
-            let origin = D3D12_TILED_RESOURCE_COORDINATE::default();
-            let one = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
-            let offset = 0;
-            let count = 1;
-            rig.queue.UpdateTileMappings(
-                &sparse, 1, Some(&origin), Some(&one), &heap, 1,
-                None, Some(&offset), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                        pResourceBefore: ManuallyDrop::new(Some(placed.clone())),
-                        pResourceAfter: ManuallyDrop::new(Some(sparse.clone())),
-                    }),
-                },
-            };
-            let barriers = [barrier];
-            let result = rig.run(|list| list.ResourceBarrier(&barriers));
-            let mut alias = ManuallyDrop::into_inner(std::ptr::read(&barriers[0].Anonymous.Aliasing));
-            ManuallyDrop::drop(&mut alias.pResourceBefore);
-            ManuallyDrop::drop(&mut alias.pResourceAfter);
-            result.unwrap();
+            crate::sparse_windows::map_tiles(&rig.queue, &sparse, &heap, &[(0, 0)]);
+            let read = rig.fetch(&sparse, 0, 2 * K64).unwrap();
+            assert_eq!(&read[..K64], bytes);
+            assert!(read[K64..].iter().all(|&byte| byte == 0));
+
+            let second = title.0.cast::<u8>().add(K64);
+            assert_eq!(mem::VirtualAlloc(second.cast(), K64, mem::MEM_COMMIT, mem::PAGE_READWRITE), second.cast());
+            second.write_bytes(0x5a, K64);
+            std::ptr::copy_nonoverlapping(second, mapping.cast::<u8>().add(K64), K64);
+            crate::sparse_windows::map_tiles(&rig.queue, &sparse, &heap, &[(1, 1)]);
             let read = rig.fetch(&sparse, 0, 2 * K64).unwrap();
             placed.Unmap(0, None);
             assert_eq!(&read[..K64], bytes);
-            assert!(read[K64..].iter().all(|&byte| byte == 0));
+            assert!(read[K64..].iter().all(|&byte| byte == 0x5a));
         }
     }
 

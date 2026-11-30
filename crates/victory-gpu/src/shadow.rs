@@ -36,6 +36,7 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
+    pub(crate) sparse: Option<crate::sparse_windows::Backing>,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -721,7 +722,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             done += hi - lo;
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
+            let Some(data) = shadow.data_at(lo - start) else { continue };
+            let held = unsafe { std::slice::from_raw_parts(data.cast_const(), hi - lo) };
             if held == title {
                 continue;
             }
@@ -1703,12 +1705,24 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) if shadow.sparse.is_none() => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(_) => (0, 0, 0, 0, 0),
                 None => (0, 0, 0, 0, 0),
             }
         })
         .collect();
-    find_pieces(scans)
+    let mut found = find_pieces(scans);
+    for ((shadow, address, end), found) in work.iter().zip(&mut found) {
+        if shadow.sparse.is_some() {
+            let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+            if let Some(before) = shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && from < to
+            {
+                *found = shadow.differing(from, to, before.as_ptr() as usize);
+            }
+        }
+    }
+    found
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
@@ -3044,6 +3058,7 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    crate::sparse_windows::trim();
     let mut idle_frames: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
@@ -3093,7 +3108,8 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
+                let bytes = s.sparse.as_ref().map_or(s.len, |sparse| sparse.bytes());
+                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, bytes)
             })
             .collect();
         eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
@@ -3263,6 +3279,7 @@ impl Shadow {
             width: Default::default(),
             buffer,
             data,
+            sparse: None,
             gpu,
             start,
             len,
@@ -3388,6 +3405,25 @@ impl Shadow {
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
+        if self.sparse.is_some() {
+            let snapshot = snapshot.as_mut_ptr();
+            if wide_back() && !keeps() {
+                let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+                for (from, to) in parts {
+                    self.mapped_parts(from, to, |at, end, data| {
+                        snaps.push((data as usize, snapshot as usize + at, end - at));
+                    });
+                }
+            } else {
+                for (from, to) in parts {
+                    self.mapped_parts(from, to, |at, end, data| {
+                        // SAFETY: this part fits in the live snapshot allocation.
+                        unsafe { copy_wide(data, snapshot.add(at), end - at) };
+                    });
+                }
+            }
+            return;
+        }
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -3469,9 +3505,7 @@ impl Shadow {
         if let Some(before) = &*snapshot
             && from < to
         {
-            // SAFETY: `writing` set the snapshot's bytes of every declared
-            // range, at the copy's offsets.
-            let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
+            let before = before.as_ptr();
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission (on several threads: gigabytes a frame, bound by
             // memory speed), title memory read only where the GPU wrote.
@@ -3479,7 +3513,7 @@ impl Shadow {
             let scanning = std::time::Instant::now();
             let differing = match found {
                 Some(found) => found,
-                None => self.differing(from, to, before),
+                None => self.differing(from, to, before as usize),
             };
             #[cfg(feature = "diagnostics")]
             let syncing = {
@@ -3500,8 +3534,10 @@ impl Shadow {
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
+                let Some(data) = self.data_at(at) else { continue };
+                let host = unsafe { std::slice::from_raw_parts_mut(data, n) };
+                // SAFETY: writing initialized the snapshot for each mapped part.
+                let old = unsafe { std::slice::from_raw_parts(before.add(at), n) };
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
@@ -3567,13 +3603,14 @@ impl Shadow {
         let Some(before) = snapshot.as_mut() else {
             return 0;
         };
+        let Some(data) = self.data_at(at) else { return 0 };
         now.clear();
         now.reserve(n);
         // SAFETY: inside the copy's mapping (checked above), read into
         // room just reserved; the card may write the mapping meanwhile, and
         // each byte read is one it held at some moment.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(data, now.as_mut_ptr(), n);
             now.set_len(n);
         }
         // SAFETY: the snapshot's allocation holds the copy's length
@@ -3605,8 +3642,8 @@ impl Shadow {
     /// `[from, to)` of the copy that differ from `before` (the bytes from
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
-    fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
-        let (start, data) = (self.start as usize, self.data as usize);
+    fn differing(&self, from: usize, to: usize, before: usize) -> Vec<(usize, usize)> {
+        let start = self.start as usize;
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
             let mut at = a;
@@ -3614,9 +3651,12 @@ impl Shadow {
                 let n = (PIECE - (start + at) % PIECE).min(b - at);
                 // SAFETY: inside the mapping, which nothing writes while a
                 // submission's results are compared.
-                let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
-                    found.push((at, n));
+                if let Some(data) = self.data_at(at) {
+                    let host = unsafe { std::slice::from_raw_parts(data.cast_const(), n) };
+                    let old = unsafe { std::slice::from_raw_parts((before as *const u8).add(at), n) };
+                    if host != old {
+                        found.push((at, n));
+                    }
                 }
                 at += n;
             }
@@ -3810,7 +3850,7 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        if self.sparse.is_some() || self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             note_stale(0);
             return true;
         }
@@ -4157,10 +4197,10 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        let copied = self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        to - from
+        copied
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
@@ -4189,7 +4229,16 @@ impl Shadow {
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                let mut was = [0u8; SAMPLE];
+                let copy = if self.sparse.is_some() {
+                    self.mapped_parts(at - start, at - start + n, |lo, hi, data| {
+                        // SAFETY: each part is mapped and within this sample.
+                        unsafe { std::ptr::copy_nonoverlapping(data, was.as_mut_ptr().add(start + lo - at), hi - lo) };
+                    });
+                    &was[..n]
+                } else {
+                    unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) }
+                };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -4293,6 +4342,9 @@ impl Shadow {
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
+        if self.sparse.is_some() {
+            return runs.into_iter().map(|(from, to, _)| self.copy(from, to)).sum();
+        }
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -4459,6 +4511,14 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if self.sparse.is_some() {
+            let mut copied = 0;
+            self.mapped_parts(from - start, to - start, |lo, hi, data| {
+                crate::host::copy_mapped(data, (start + lo) as *const u8, hi - lo, false);
+                copied += hi - lo;
+            });
+            return copied;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -4546,9 +4606,43 @@ impl Shadow {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+            self.mapped_parts(from, to, |at, end, _| {
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(at - from), snapshot.as_mut_ptr().add(at), end - at) };
+            });
         }
         self.changed(from, to);
+    }
+
+    /// The mapped CPU bytes of a span contained within a single tile.
+    fn data_at(&self, offset: usize) -> Option<*mut u8> {
+        match &self.sparse {
+            Some(sparse) => sparse.pointer(offset),
+            // SAFETY: callers pass an offset inside the dense copy.
+            None => Some(unsafe { self.data.add(offset) }),
+        }
+    }
+
+    pub(crate) fn sparse_pending(&self) -> bool {
+        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn mapped_parts(&self, from: usize, to: usize, mut part: impl FnMut(usize, usize, *mut u8)) {
+        if from >= to {
+            return;
+        }
+        if self.sparse.is_none() {
+            part(from, to, self.data_at(from).unwrap());
+            return;
+        }
+        let tile = crate::sparse_windows::TILE;
+        let mut at = from;
+        while at < to {
+            let end = ((at / tile + 1) * tile).min(to);
+            if let Some(data) = self.data_at(at) {
+                part(at, end, data);
+            }
+            at = end;
+        }
     }
 
     /// Of a copy in the card's memory: where its CPU side is.
@@ -4923,7 +5017,8 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let Some(data) = self.data_at(at) else { return 0 };
+        unsafe { crate::land::piece(self.start as usize + at, data, held.add(at), &[(0, n)], false, notes, self) }
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -5797,6 +5892,9 @@ fn make_loose(
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
+        if crate::sparse_windows::on() {
+            crate::sparse_windows::dense(crate::sparse_windows::Dense::Bar);
+        }
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5817,6 +5915,29 @@ fn make_loose(
         WINDOWS_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         WINDOWS_REFUSED[1].fetch_add(len, Ordering::Relaxed);
         return None;
+    }
+    if crate::sparse_windows::on() {
+        use crate::sparse_windows::{self, Backing, Dense};
+        if window_card_most() != 0 || windows_own() {
+            sparse_windows::dense(Dense::Card);
+        } else {
+            match Backing::new(host()?, start as usize, len as usize) {
+                Ok((buffer, backing)) => {
+                    crate::host::name(&buffer, || format!("sparse title memory {start:#x}+{len:#x}"));
+                    // SAFETY: a live reserved buffer.
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+                    shadow.window = true;
+                    shadow.sparse = Some(backing);
+                    let shadow = Arc::new(shadow);
+                    sparse_windows::register(&shadow);
+                    note(&shadow);
+                    map.insert((start, len), shadow.clone());
+                    return Some(shadow);
+                }
+                Err(reason) => sparse_windows::dense(reason),
+            }
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));

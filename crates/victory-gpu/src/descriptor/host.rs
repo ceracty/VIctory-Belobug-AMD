@@ -2983,7 +2983,8 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    pub(crate) fn raw_at(&self, index: u32, held: Held, offset: u64, len: u64) {
+        let buffer = &held.resource;
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3007,7 +3008,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_held(index, Some(held));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3023,7 +3024,8 @@ impl HostHeap {
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    pub(crate) fn raw_uav_at(&self, index: u32, held: Held, offset: u64, len: u64) {
+        let buffer = &held.resource;
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -3050,7 +3052,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_held(index, Some(held));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3807,9 +3809,9 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 type Kept = Option<Held>;
 
 /// What a slot holds of what it shows: the resource, and the copy itself
-/// when the copy is a part of a buffer shared with others
-/// (`crate::shadow::exact_slab`): the part is free again once nothing holds
-/// the copy, whatever holds the buffer.
+/// when it owns a slab slice, an in-place heap charge, or sparse tiles.
+/// The lease follows the slot through retirement so the backing stays
+/// allocated while a submission can still use it.
 #[derive(Clone)]
 pub(crate) struct Held {
     pub(crate) resource: ID3D12Resource,
@@ -3825,7 +3827,17 @@ impl From<ID3D12Resource> for Held {
 impl Held {
     /// What a buffer view made on `shadow` holds.
     fn of(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Held {
-        Held { resource: shadow.buffer.clone(), lease: (shadow.sliced() || shadow.owns_heap_charge()).then(|| shadow.clone()) }
+        Held { resource: shadow.buffer.clone(), lease: (shadow.sliced() || shadow.owns_heap_charge() || shadow.sparse.is_some()).then(|| shadow.clone()) }
+    }
+
+    /// Root slots already keep ordinary shadows with their list. Sparse
+    /// tiles also need a lease when the dynamic slot is retired.
+    pub(crate) fn of_root(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Held {
+        if shadow.sparse.is_some() {
+            Self::of(shadow)
+        } else {
+            shadow.buffer.clone().into()
+        }
     }
 
     /// The same resource, and the same part of it.
@@ -5569,7 +5581,7 @@ mod tests {
             let mut bytes = [0u8; 32];
             crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
         };
-        heap.raw_at(index, &buffer, 64, 1024);
+        heap.raw_at(index, buffer.clone().into(), 64, 1024);
         let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
         assert_eq!(slot, beside, "copied as it was made");
         heap.null_raw_at(index);

@@ -94,6 +94,7 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+mod sparse_windows;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
