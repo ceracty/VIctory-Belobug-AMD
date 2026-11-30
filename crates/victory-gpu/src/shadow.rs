@@ -5778,8 +5778,40 @@ fn make_loose(
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
 /// bytes), each with the asking that last took it; the askings so far; and
 /// the number of copies at which the idle ones are looked for next.
+///
+/// In [`EXACT_SHARDS`] parts by start address with [`less_locks`], else all
+/// in the first.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, usize)> = Mutex::new((0, BTreeMap::new(), 0));
+static EXACT: [Mutex<(BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, usize)>; EXACT_SHARDS] =
+    [const { Mutex::new((BTreeMap::new(), 0)) }; EXACT_SHARDS];
+const EXACT_SHARDS: usize = 16;
+
+/// The askings for [`exact`] copies so far, all parts together.
+static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the list threads' hot shared locks are split or kept per thread
+/// (`VICTORY_LESS_LOCKS=1`): [`exact`]'s copies in parts by address, and in
+/// `draw.rs` and `resource.rs` the command signatures and placed textures
+/// each thread had. What is kept, made and let go stays as without it.
+///
+/// Run 2026-11-29 20:04 (12 threads): 12.8% of the list threads' samples
+/// waited in `Mutex::lock_contended` under `shadow::exact` (~2,850 askings a
+/// frame, one lock). An earlier try also pooled the copies' buffers and the
+/// title then streamed textures faster than the PC's memory held: runs 19:31
+/// and 19:56 fell in the prologue with 2-73 MB free. No pool here.
+pub(crate) fn less_locks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LESS_LOCKS").is_some_and(|v| v == "1"))
+}
+
+fn exact_shard(address: u64) -> usize {
+    if !less_locks() {
+        return 0;
+    }
+    // Views lie on dwords at least; ring positions step by tens of bytes.
+    let h = (address >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 60) as usize % EXACT_SHARDS
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5810,8 +5842,8 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// looked at, under the lock, for each of them): at most that many more idle
 /// ones (64 KiB of the PC's memory each at least) wait to go.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
+    /// Copies kept (all together) before the idle ones are looked for, and
+    /// the askings an idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
@@ -5820,13 +5852,18 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    // (With parts, each looks for its idle ones at a share of `MANY`, and
+    // another part in turn is looked through with it: `exact_sweep_other`.)
+    let split = less_locks();
+    let many = if split { MANY / 4 } else { MANY };
+    let part = &EXACT[exact_shard(address)];
     {
-        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-        let (tick, map, _) = &mut *guard;
-        *tick += 1;
-        let now = *tick;
-        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-            *used = now;
+        let mut guard = part.lock().unwrap_or_else(|e| e.into_inner());
+        // (Counted under the lock, as with one map: a thread that waited
+        // for it does not stamp the copy with an older asking.)
+        let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some((shadow, used)) = guard.0.get_mut(&(address, len)) {
+            *used = (*used).max(now);
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
             return Some(shadow.clone());
         }
@@ -5836,29 +5873,80 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map, next_look) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
+    // With parts, the idle copies taken out are dropped once the lock is
+    // open: dropping the last reference to a buffer is the driver freeing
+    // it, and every list thread asking for such a view waited for that.
+    // Without, they go under the lock, as they always did.
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut guard = part.lock().unwrap_or_else(|e| e.into_inner());
+    let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    let (map, next_look) = &mut *guard;
     // Another thread made the same one meanwhile: theirs, as a list or a
     // slot may hold it already (ours goes with its last reference).
     if let Some((theirs, used)) = map.get_mut(&(address, len)) {
-        *used = now;
+        *used = (*used).max(now);
         theirs.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(theirs.clone());
+        let theirs = theirs.clone();
+        drop(guard);
+        drop(shadow);
+        return Some(theirs);
     }
-    if map.len() >= (*next_look).max(MANY) {
+    let swept = map.len() >= (*next_look).max(many);
+    if swept {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-        *next_look = map.len() + MANY;
+        if split {
+            exact_idle(map, now, &mut gone);
+        } else {
+            map.retain(|_, (shadow, used)| {
+                Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            });
+        }
+        *next_look = map.len() + many;
     }
     map.insert((address, len), (shadow.clone(), now));
+    drop(guard);
+    drop(gone);
+    if split && swept {
+        exact_sweep_other(now);
+    }
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
+}
+
+/// The askings an [`exact`] copy nothing asked for stays for.
+const EXACT_LATELY: u64 = 512;
+
+/// Takes the idle copies out of a part of [`EXACT`] into `gone`, to be
+/// dropped with its lock open (the age first: the reference count asks the
+/// driver).
+fn exact_idle(map: &mut BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, now: u64, gone: &mut Vec<Arc<Shadow>>) {
+    map.retain(|_, (shadow, used)| {
+        let keep = *used + EXACT_LATELY > now
+            || Arc::strong_count(shadow) > 1
+            || crate::host::references(&shadow.buffer) > 1;
+        if !keep {
+            gone.push(shadow.clone());
+        }
+        keep
+    });
+}
+
+/// With parts: each time one looks for its idle copies, the next in turn
+/// does too, if its lock is free. A part the title stopped asking in would
+/// otherwise keep its copies for the run (it looks only when it makes one),
+/// where the one map let them go at its next look.
+fn exact_sweep_other(now: u64) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let at = NEXT.fetch_add(1, Ordering::Relaxed) % EXACT_SHARDS;
+    let mut gone = Vec::new();
+    if let Ok(mut guard) = EXACT[at].try_lock() {
+        let (map, next_look) = &mut *guard;
+        exact_idle(map, now, &mut gone);
+        *next_look = (*next_look).min(map.len() + 256 / 4);
+    }
+    drop(gone);
 }
 
 /// Copies of single views' bytes made since the start.
@@ -5872,7 +5960,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept: usize = EXACT.iter().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).0.len()).sum();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",

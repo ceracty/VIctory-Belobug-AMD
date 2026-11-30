@@ -3142,6 +3142,63 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // With `crate::shadow::less_locks`, what this thread was told before:
+    // [`PLACED_TEXTURES`] keeps each resource for the run, so an answer once
+    // given never changes. Every draw that reads a placed texture asked under
+    // that one lock (5.9% of the list threads' samples, run 2026-11-29 19:31).
+    if !crate::shadow::less_locks() {
+        return texture_at_shared(address, desc);
+    }
+    if let Some(r) = near_placed(address, desc) {
+        return Some(r as This);
+    }
+    let made = texture_at_shared(address, desc)?;
+    keep_near_placed(address, desc, made as usize);
+    Some(made)
+}
+
+/// The entries of [`near_placed`]: this many a thread (~300 KiB), each place
+/// holding the last texture whose address and description hash there.
+#[cfg(windows)]
+const NEAR_PLACED: usize = 4096;
+
+#[cfg(windows)]
+thread_local! {
+    static NEAR: std::cell::RefCell<Vec<(u64, [u32; 14], usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+fn near_place(address: u64, desc: &[u32; 14]) -> usize {
+    let mut h = address.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &w in desc {
+        h = (h ^ u64::from(w)).wrapping_mul(0x100_0000_01B3);
+    }
+    (h >> 32) as usize % NEAR_PLACED
+}
+
+/// [`texture_at`]'s answer for `address` and `desc` (as asked, filler and
+/// all), if this thread had it lately.
+#[cfg(windows)]
+fn near_placed(address: u64, desc: &[u32; 14]) -> Option<usize> {
+    NEAR.with_borrow(|near| {
+        let (a, d, r) = near.get(near_place(address, desc))?;
+        (*a == address && d == desc && *r != 0).then_some(*r)
+    })
+}
+
+#[cfg(windows)]
+fn keep_near_placed(address: u64, desc: &[u32; 14], resource: usize) {
+    NEAR.with_borrow_mut(|near| {
+        if near.is_empty() {
+            near.resize(NEAR_PLACED, (0, [0; 14], 0));
+        }
+        near[near_place(address, desc)] = (address, *desc, resource);
+    });
+}
+
+/// [`texture_at`] under the lock of [`PLACED_TEXTURES`].
+#[cfg(windows)]
+fn texture_at_shared(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in

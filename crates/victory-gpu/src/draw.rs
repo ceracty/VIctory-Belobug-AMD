@@ -4168,7 +4168,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
@@ -4238,12 +4238,34 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+///
+/// Kept for the whole run, so a reference to it is handed out. With
+/// `crate::shadow::less_locks` each thread also remembers those it had: ~4,800
+/// indirect executions a frame on 12 threads each took one lock and added and
+/// dropped a reference on the same driver object.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    thread_local! {
+        static NEAR: std::cell::RefCell<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !crate::shadow::less_locks() {
+        return made_signature(kind, stride);
+    }
+    if let Some(s) = NEAR.with_borrow(|near| near.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| *s)) {
+        return Some(s);
+    }
+    let made = made_signature(kind, stride)?;
+    NEAR.with_borrow_mut(|near| near.push(((kind, stride), made)));
+    Some(made)
+}
+
+/// [`host_signature`] behind the lock: made once, never dropped.
+fn made_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+        return Some(*s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -4268,8 +4290,8 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 
