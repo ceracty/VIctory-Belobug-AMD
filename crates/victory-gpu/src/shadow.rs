@@ -473,7 +473,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
-fn window_card_most() -> u64 {
+pub(crate) fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
@@ -561,6 +561,15 @@ pub(crate) fn sparse_bar_room(host: &Host, growth: u64) -> bool {
         used.saturating_add(growth)
             .saturating_add(crate::resource::targets_room_kept())
             <= budget / 100 * limit
+    })
+}
+
+/// The dense card-window threshold, with room reserved for render targets.
+pub(crate) fn sparse_card_room(host: &Host, growth: u64) -> bool {
+    host.video_memory().is_none_or(|[budget, used, ..]| {
+        used.saturating_add(growth)
+            .saturating_add(crate::resource::targets_room_kept())
+            <= budget / 10 * 8
     })
 }
 
@@ -792,8 +801,10 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
-pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+pub(crate) fn send_copied(dst: usize, len: usize, dense: bool) {
+    let dense = dense.then(carded_copies).into_iter().flatten();
+    let sparse = crate::sparse_windows::card_windows().into_iter().filter(|shadow| !shadow.written());
+    for shadow in dense.chain(sparse) {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -3359,6 +3370,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let len = len.min(self.left(address));
+        crate::sparse_windows::note_write(address, len);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -3377,7 +3390,6 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
-        let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3390,6 +3402,9 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        if len != 0 && self.sparse.is_some() && crate::sparse_windows::card_on() {
+            self.written.store(true, Ordering::Relaxed);
+        }
         if self.place.is_some() {
             return;
         }
@@ -4544,12 +4559,15 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if self.sparse.is_some() {
+        if let Some(sparse) = &self.sparse {
             let mut copied = 0;
             self.mapped_parts(from - start, to - start, |lo, hi, data| {
                 crate::host::copy_mapped(data, (start + lo) as *const u8, hi - lo, false);
                 copied += hi - lo;
             });
+            if copied != 0 {
+                sparse.changed(from - start, to - start);
+            }
             return copied;
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -5940,7 +5958,7 @@ fn make_loose(
     let host = host()?;
     let sparse_bar = sparse_windows::bar_on() && window_mapped_most() != 0 && host.mapped_card_memory();
     let dense_bar = if sparse_bar {
-        match Backing::new(host, start as usize, len as usize, Pool::Bar) {
+        match Backing::new(host, start as usize, len as usize, Pool::Bar, sparse_windows::was_written(start, len)) {
             Ok((buffer, backing)) => return Some(install_sparse(buffer, backing)),
             Err(Dense::Unsupported | Dense::Query) if sparse_bar_room(host, len) => {
                 window_mapped_for(len)
@@ -5976,13 +5994,18 @@ fn make_loose(
         WINDOWS_REFUSED[1].fetch_add(len, Ordering::Relaxed);
         return None;
     }
+    let mut sparse_allocation_failed = false;
     if sparse_windows::on() {
-        if window_card_most() != 0 || windows_own() {
+        if !sparse_windows::card_on() && (window_card_most() != 0 || windows_own()) {
             sparse_windows::dense(Dense::Card);
         } else {
-            match Backing::new(host, start as usize, len as usize, Pool::Shared) {
+            let written = sparse_windows::was_written(start, len);
+            match Backing::new(host, start as usize, len as usize, Pool::Shared, written) {
                 Ok((buffer, backing)) => return Some(install_sparse(buffer, backing)),
-                Err(reason) => sparse_windows::dense(reason),
+                Err(reason) => {
+                    sparse_allocation_failed = sparse_windows::card_on() && matches!(reason, Dense::Allocation);
+                    sparse_windows::dense(reason);
+                }
             }
         }
     }
@@ -5990,7 +6013,7 @@ fn make_loose(
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match (!sparse_allocation_failed).then(|| window_card_for(len)).flatten() {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {

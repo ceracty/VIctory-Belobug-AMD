@@ -1,6 +1,7 @@
-//! CPU-visible 64 KiB tiles for loose title windows.
+//! CPU-visible 64 KiB tiles and optional card sides for loose title windows.
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
@@ -20,6 +21,20 @@ pub(crate) fn on() -> bool {
 pub(crate) fn bar_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     on() && *ON.get_or_init(|| std::env::var_os("VICTORY_SPARSE_BAR").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn card_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on() && *ON.get_or_init(|| {
+        card_requested(
+            std::env::var_os("VICTORY_SPARSE_CARD").is_some_and(|v| v == "1"),
+            crate::shadow::window_card_most(),
+        )
+    })
+}
+
+fn card_requested(enabled: bool, bytes: u64) -> bool {
+    enabled && bytes != 0
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +64,46 @@ static LIVE: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
 static REMAPPED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static SHARED_POOL: Mutex<Vec<Arc<Heap>>> = Mutex::new(Vec::new());
 static BAR_POOL: Mutex<Vec<Arc<Heap>>> = Mutex::new(Vec::new());
+static CARD_POOL: Mutex<Vec<Arc<Heap>>> = Mutex::new(Vec::new());
+static CARD_WINDOWS: AtomicU64 = AtomicU64::new(0);
+static CARD_MAPPED: AtomicU64 = AtomicU64::new(0);
+static CARD_ALIASED: AtomicU64 = AtomicU64::new(0);
+static CARD_WRITABLE: AtomicU64 = AtomicU64::new(0);
+static CARD_UPLOAD: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static UPLOAD_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
+static UPLOAD_VALUE: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: RwLock<BTreeSet<u64>> = RwLock::new(BTreeSet::new());
+
+fn write_blocks(start: u64, len: u64) -> std::ops::RangeInclusive<u64> {
+    start / TILE as u64..=start.saturating_add(len - 1) / TILE as u64
+}
+
+pub(crate) fn note_write(start: u64, len: u64) {
+    if len == 0 || !card_on() {
+        return;
+    }
+    let blocks = write_blocks(start, len);
+    {
+        let written = WRITTEN.read().unwrap_or_else(|e| e.into_inner());
+        if blocks.clone().all(|block| written.contains(&block)) {
+            return;
+        }
+    }
+    WRITTEN
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(blocks);
+}
+
+pub(crate) fn was_written(start: u64, len: u64) -> bool {
+    card_on()
+        && WRITTEN
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(write_blocks(start, len))
+            .next()
+            .is_some()
+}
 static BAR_WINDOWS: AtomicU64 = AtomicU64::new(0);
 static BAR_MAPPED: AtomicU64 = AtomicU64::new(0);
 static BAR_LATE_SHARED: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +112,7 @@ static BAR_LATE_SHARED: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Pool {
     Shared,
     Bar,
+    Card,
 }
 
 impl Pool {
@@ -64,6 +120,7 @@ impl Pool {
         match self {
             Self::Shared => &SHARED_POOL,
             Self::Bar => &BAR_POOL,
+            Self::Card => &CARD_POOL,
         }
     }
 
@@ -80,6 +137,7 @@ impl Pool {
                 properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
             }
             Self::Bar => properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD,
+            Self::Card => properties.Type = D3D12_HEAP_TYPE_DEFAULT,
         }
         properties
     }
@@ -87,7 +145,7 @@ impl Pool {
 
 struct Heap {
     pool: Pool,
-    placed: ID3D12Resource,
+    placed: Option<ID3D12Resource>,
     heap: ID3D12Heap,
     cpu: usize,
     free: Mutex<Vec<u32>>,
@@ -98,6 +156,8 @@ impl Heap {
         let index = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
         if self.pool == Pool::Bar {
             BAR_MAPPED.fetch_add(TILE as u64, Relaxed);
+        } else if self.pool == Pool::Card {
+            CARD_MAPPED.fetch_add(TILE as u64, Relaxed);
         }
         Some(Tile {
             heap: self.clone(),
@@ -136,16 +196,20 @@ impl Heap {
                 crate::host::resident(device, &heap)?;
                 crate::host::mapped(device)?;
             }
-            device.CreatePlacedResource(
-                &heap,
-                0,
-                &desc(HEAP_BYTES),
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut placed,
-            )?;
-            let placed = placed.ok_or_else(windows::core::Error::empty)?;
-            placed.Map(0, None, Some(&mut cpu))?;
+            if pool != Pool::Card {
+                device.CreatePlacedResource(
+                    &heap,
+                    0,
+                    &desc(HEAP_BYTES),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut placed,
+                )?;
+                placed
+                    .as_ref()
+                    .ok_or_else(windows::core::Error::empty)?
+                    .Map(0, None, Some(&mut cpu))?;
+            }
             Ok(Self {
                 pool,
                 heap,
@@ -160,7 +224,9 @@ impl Heap {
 impl Drop for Heap {
     fn drop(&mut self) {
         // SAFETY: all tiles have been released and no CPU access remains.
-        unsafe { self.placed.Unmap(0, None) };
+        if let Some(placed) = &self.placed {
+            unsafe { placed.Unmap(0, None) };
+        }
     }
 }
 
@@ -185,6 +251,8 @@ impl Drop for Tile {
         if self.heap.pool == Pool::Bar {
             BAR_MAPPED.fetch_sub(TILE as u64, Relaxed);
             crate::shadow::release_bar(TILE as u64);
+        } else if self.heap.pool == Pool::Card {
+            CARD_MAPPED.fetch_sub(TILE as u64, Relaxed);
         }
         self.heap
             .free
@@ -259,6 +327,29 @@ fn bar_tiles(host: &Host, count: usize, require_all: bool) -> Option<Vec<Tile>> 
     Some(tiles)
 }
 
+// Budget refusal aliases a tile. A D3D error during creation abandons the card side.
+fn card_tile(
+    host: &Host,
+    pool: &mut Vec<Arc<Heap>>,
+    room: bool,
+) -> windows::core::Result<Option<Tile>> {
+    if !room || bar_tile_room(crate::shadow::window_card_most(), CARD_MAPPED.load(Relaxed)) == 0 {
+        return Ok(None);
+    }
+    for heap in pool.iter() {
+        if let Some(tile) = heap.take() {
+            return Ok(Some(tile));
+        }
+    }
+    if !crate::shadow::sparse_card_room(host, HEAP_BYTES) {
+        return Ok(None);
+    }
+    let heap = Arc::new(Heap::new(&host.device, Pool::Card, false)?);
+    let tile = heap.take();
+    pool.push(heap);
+    Ok(tile)
+}
+
 fn desc(size: u64) -> D3D12_RESOURCE_DESC {
     crate::inplace::buffer_desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 }
@@ -284,8 +375,104 @@ fn committed(start: usize, len: usize) -> Option<Vec<bool>> {
     Some(tiles)
 }
 
+enum CardTile {
+    Null,
+    Aliased,
+    Vram(Tile),
+}
+
+impl CardTile {
+    fn vram(&self) -> bool {
+        matches!(self, Self::Vram(_))
+    }
+
+    fn mapped(vram: Option<Tile>) -> Self {
+        vram.map_or(Self::Aliased, Self::Vram)
+    }
+}
+
+struct Card {
+    cpu: ID3D12Resource,
+    state: Mutex<CardState>,
+}
+
+struct CardState {
+    tiles: Vec<CardTile>,
+    dirty: Vec<(usize, usize)>,
+    writable: bool,
+}
+
+impl Drop for CardState {
+    fn drop(&mut self) {
+        let counter = if self.writable {
+            &CARD_WRITABLE
+        } else {
+            &CARD_WINDOWS
+        };
+        counter.fetch_sub(1, Relaxed);
+        let aliases = self
+            .tiles
+            .iter()
+            .filter(|tile| matches!(tile, CardTile::Aliased))
+            .count();
+        CARD_ALIASED.fetch_sub((aliases * TILE) as u64, Relaxed);
+    }
+}
+
+fn reserved(device: &ID3D12Device, len: usize) -> windows::core::Result<ID3D12Resource> {
+    let mut buffer = None;
+    // SAFETY: a row-major buffer begins in COMMON with NULL tiles.
+    unsafe {
+        device.CreateReservedResource(
+            &desc(len as u64),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )?;
+    }
+    buffer.ok_or_else(windows::core::Error::empty)
+}
+
+fn make_card(
+    host: &Host,
+    cpu: &ID3D12Resource,
+    len: usize,
+    tiles: &[Option<Tile>],
+) -> windows::core::Result<(ID3D12Resource, Card)> {
+    let buffer = reserved(&host.device, len)?;
+    let mut pool = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let room = crate::shadow::sparse_card_room(host, 0);
+    let mut slots = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        slots.push(if tile.is_some() {
+            CardTile::mapped(card_tile(host, &mut pool, room)?)
+        } else {
+            CardTile::Null
+        });
+    }
+    let aliases = slots
+        .iter()
+        .filter(|tile| matches!(tile, CardTile::Aliased))
+        .count();
+    CARD_ALIASED.fetch_add((aliases * TILE) as u64, Relaxed);
+    CARD_WINDOWS.fetch_add(1, Relaxed);
+    Ok((
+        buffer,
+        Card {
+            cpu: cpu.clone(),
+            state: Mutex::new(CardState {
+                tiles: slots,
+                dirty: Vec::new(),
+                writable: false,
+            }),
+        },
+    ))
+}
+
 pub(crate) struct Backing {
     pool: Pool,
+    card: Option<Card>,
+    kept_one_sided: bool,
     tiles: Mutex<Vec<Option<Tile>>>,
     bytes: AtomicU64,
     scan: AtomicBool,
@@ -298,6 +485,7 @@ impl Backing {
         start: usize,
         len: usize,
         pool: Pool,
+        written: bool,
     ) -> Result<(ID3D12Resource, Self), Dense> {
         if pool == Pool::Bar && bar_room() == 0 {
             return Err(Dense::Allocation);
@@ -328,18 +516,7 @@ impl Backing {
         } else {
             0
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: a row-major buffer begins in COMMON with NULL tiles.
-        unsafe {
-            host.device.CreateReservedResource(
-                &desc(len as u64),
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        }
-        .map_err(|_| Dense::Allocation)?;
-        let buffer = buffer.ok_or(Dense::Allocation)?;
+        let buffer = reserved(&host.device, len).map_err(|_| Dense::Allocation)?;
         let mut bar = if pool == Pool::Bar {
             bar_tiles(host, bar_count, true).ok_or(Dense::Allocation)?
         } else {
@@ -364,6 +541,22 @@ impl Backing {
             };
             tiles.push(tile);
         }
+        let try_card = card_on() && pool == Pool::Shared;
+        let kept_one_sided = card_on() && written;
+        if kept_one_sided {
+            CARD_WRITABLE.fetch_add(1, Relaxed);
+        }
+        let (buffer, card) = if try_card && !written {
+            match make_card(host, &buffer, len, &tiles) {
+                Ok((card_buffer, card)) => (card_buffer, Some(card)),
+                Err(error) => {
+                    tracing::warn!(%error, start, len, "sparse window card backing could not be created");
+                    (buffer, None)
+                }
+            }
+        } else {
+            (buffer, None)
+        };
         WINDOWS.fetch_add(1, Relaxed);
         CAPACITY.fetch_add(len as u64, Relaxed);
         MAPPED.fetch_add(bytes, Relaxed);
@@ -374,6 +567,8 @@ impl Backing {
             buffer,
             Self {
                 pool,
+                card,
+                kept_one_sided,
                 tiles: Mutex::new(tiles),
                 bytes: AtomicU64::new(bytes),
                 scan: AtomicBool::new(true),
@@ -399,6 +594,10 @@ impl Backing {
         let start = shadow.span().0 as usize;
         let pending = shadow.sparse_pending();
         let mut tiles = self.tiles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut card = self
+            .card
+            .as_ref()
+            .map(|card| card.state.lock().unwrap_or_else(|e| e.into_inner()));
         let mut retry = false;
         let mut blocked = false;
         if self.bytes() < self.len as u64 {
@@ -418,6 +617,11 @@ impl Backing {
                         Vec::new()
                     }
                     .into_iter();
+                    let mut card_pool = card
+                        .as_ref()
+                        .filter(|state| !state.writable)
+                        .map(|_| CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+                    let room = card_pool.is_some() && crate::shadow::sparse_card_room(host, 0);
                     let missing = tiles
                         .iter_mut()
                         .zip(committed)
@@ -438,6 +642,19 @@ impl Backing {
                                 if self.pool == Pool::Bar && tile.heap.pool == Pool::Shared {
                                     BAR_LATE_SHARED.fetch_add(1, Relaxed);
                                 }
+                                if let Some(card) = card.as_mut() {
+                                    let vram = card_pool.as_mut().and_then(|pool| match card_tile(host, pool, room) {
+                                        Ok(tile) => tile,
+                                        Err(error) => {
+                                            tracing::warn!(%error, "late sparse card tile will alias the CPU tile");
+                                            None
+                                        }
+                                    });
+                                    if vram.is_none() {
+                                        CARD_ALIASED.fetch_add(TILE as u64, Relaxed);
+                                    }
+                                    card.tiles[i] = CardTile::mapped(vram);
+                                }
                                 *slot = Some(tile);
                                 self.bytes.fetch_add(TILE as u64, Relaxed);
                                 MAPPED.fetch_add(TILE as u64, Relaxed);
@@ -454,30 +671,71 @@ impl Backing {
                 retry = true;
             }
         }
-        // Group by heap. Each region/range pair maps one tile.
-        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, u32)>> = Default::default();
-        for (i, tile) in tiles.iter().enumerate() {
-            if let Some(tile) = tile.as_ref().filter(|tile| !tile.queued) {
-                groups
-                    .entry(Arc::as_ptr(&tile.heap) as usize)
-                    .or_default()
-                    .push((i, tile.index));
+        let mut cpu_groups = TileMappings::default();
+        let mut card_groups = TileMappings::default();
+        for (i, cpu) in tiles.iter_mut().enumerate() {
+            if let Some(cpu) = cpu.as_mut().filter(|tile| !tile.queued) {
+                cpu_groups.add(i, cpu);
+                if let Some(card) = card.as_mut() {
+                    if let CardTile::Vram(tile) = &card.tiles[i] {
+                        card_groups.add(i, tile);
+                        card.dirty.push((i * TILE, (i + 1) * TILE));
+                    } else {
+                        card_groups.add(i, cpu);
+                    }
+                }
+                cpu.queued = true;
             }
         }
-        let mapped = !groups.is_empty();
-        for group in groups.values() {
-            let heap = &tiles[group[0].0].as_ref().unwrap().heap.heap;
-            map_tiles(host.queue(), &shadow.buffer, heap, group);
-            CALLS.fetch_add(1, Relaxed);
-            for &(i, _) in group {
-                tiles[i].as_mut().unwrap().queued = true;
-            }
-        }
+        let mapped = !cpu_groups.0.is_empty();
+        cpu_groups.queue(
+            host,
+            self.card.as_ref().map_or(&shadow.buffer, |card| &card.cpu),
+        );
+        card_groups.queue(host, &shadow.buffer);
         if retry {
             RETRIES.fetch_add(1, Relaxed);
             self.rescan();
         }
         (mapped, blocked)
+    }
+
+    pub(crate) fn changed(&self, from: usize, to: usize) {
+        if let Some(card) = &self.card {
+            let mut state = card.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.writable && from < to {
+                state.dirty.push((from, to));
+            }
+        }
+    }
+
+    fn alias_for_writes(&self, host: &Host, shadow: &Shadow, card: &Card) -> bool {
+        let tiles = self.tiles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = card.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.writable {
+            return false;
+        }
+        let mut mappings = TileMappings::default();
+        let mut retired = Vec::new();
+        for (i, slot) in state.tiles.iter_mut().enumerate() {
+            if slot.vram() {
+                let cpu = tiles[i].as_ref().unwrap();
+                if cpu.queued {
+                    mappings.add(i, cpu);
+                }
+                retired.push(std::mem::replace(slot, CardTile::Aliased));
+            }
+        }
+        let mapped = !mappings.0.is_empty();
+        mappings.queue(host, &shadow.buffer);
+        CARD_ALIASED.fetch_add((retired.len() * TILE) as u64, Relaxed);
+        state.writable = true;
+        state.dirty.clear();
+        CARD_WINDOWS.fetch_sub(1, Relaxed);
+        CARD_WRITABLE.fetch_add(1, Relaxed);
+        // Prior draws and the remapping itself are ordered on the drawing queue.
+        crate::host::retire(retired);
+        mapped
     }
 
     fn rescan(&self) {
@@ -488,6 +746,9 @@ impl Backing {
 
 impl Drop for Backing {
     fn drop(&mut self) {
+        if self.kept_one_sided {
+            CARD_WRITABLE.fetch_sub(1, Relaxed);
+        }
         if self.pool == Pool::Bar {
             BAR_WINDOWS.fetch_sub(1, Relaxed);
         }
@@ -495,6 +756,18 @@ impl Drop for Backing {
         CAPACITY.fetch_sub(self.len as u64, Relaxed);
         MAPPED.fetch_sub(self.bytes(), Relaxed);
     }
+}
+
+pub(crate) fn card_windows() -> Vec<Arc<Shadow>> {
+    if CARD_WINDOWS.load(Relaxed) == 0 {
+        return Vec::new();
+    }
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|shadow| shadow.sparse.as_ref().unwrap().card.is_some())
+        .collect()
 }
 
 pub(crate) fn register(shadow: &Arc<Shadow>) {
@@ -556,7 +829,7 @@ pub(crate) fn prepare(host: &Host) -> bool {
 
 pub(crate) fn trim() {
     if on() {
-        for kind in [Pool::Shared, Pool::Bar] {
+        for kind in [Pool::Shared, Pool::Bar, Pool::Card] {
             kind.heaps()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -565,7 +838,7 @@ pub(crate) fn trim() {
     }
 }
 
-pub(crate) fn frame_line() -> String {
+pub(crate) fn frame_line(frames: f64) -> String {
     if !on() {
         return String::new();
     }
@@ -598,7 +871,181 @@ pub(crate) fn frame_line() -> String {
             BAR_LATE_SHARED.load(Relaxed)
         );
     }
+    if card_on() {
+        use std::fmt::Write;
+        let (bytes, calls) =
+            std::mem::take(&mut *CARD_UPLOAD.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = write!(
+            line,
+            "; card sides (VICTORY_SPARSE_CARD=1): {} windows two-sided, VRAM tiles {:.1} MB, aliased tiles {:.1} MB, pool heaps {} MB, copied up per frame {:.1} MB in {:.1} copies, writes-declared windows kept one-sided {}",
+            CARD_WINDOWS.load(Relaxed),
+            mb(CARD_MAPPED.load(Relaxed)),
+            mb(CARD_ALIASED.load(Relaxed)),
+            heap_mb(Pool::Card),
+            mb(bytes) / frames,
+            calls as f64 / frames,
+            CARD_WRITABLE.load(Relaxed)
+        );
+    }
     line
+}
+
+type MappingGroup = (Arc<Heap>, Vec<(usize, u32)>);
+
+#[derive(Default)]
+struct TileMappings(BTreeMap<usize, MappingGroup>);
+
+impl TileMappings {
+    fn add(&mut self, i: usize, tile: &Tile) {
+        self.0
+            .entry(Arc::as_ptr(&tile.heap) as usize)
+            .or_insert_with(|| (tile.heap.clone(), Vec::new()))
+            .1
+            .push((i, tile.index));
+    }
+
+    fn queue(self, host: &Host, buffer: &ID3D12Resource) {
+        for (heap, group) in self.0.into_values() {
+            map_tiles(host.queue(), buffer, &heap.heap, &group);
+            CALLS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Coalesce dirty bytes within adjacent VRAM tiles, keeping gaps and aliases
+/// out of the copy. An aliased physical tile must never be a copy destination.
+fn copy_runs(
+    mut dirty: Vec<(usize, usize)>,
+    mut vram: impl FnMut(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    dirty.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in dirty {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (mut lo, hi) in merged {
+        while lo < hi {
+            let tile = lo / TILE;
+            let end = hi.min((tile + 1) * TILE);
+            if vram(tile) {
+                match runs.last_mut() {
+                    Some(last) if lo == last.1 => last.1 = end,
+                    _ => runs.push((lo, end)),
+                }
+            }
+            lo = end;
+        }
+    }
+    runs
+}
+
+/// A recorded upload list and the upload fence value after which it may be
+/// recorded again.
+struct UploadSlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    done_at: u64,
+}
+
+// SAFETY: free-threaded D3D12 objects, used only under the submission lock.
+unsafe impl Send for UploadSlot {}
+
+/// Upload lists used again once the card has run them. A list and an
+/// allocator made for every submission (about 17 a frame) cost the driver
+/// memory and the submitting thread time.
+static UPLOAD_RING: Mutex<Vec<UploadSlot>> = Mutex::new(Vec::new());
+
+/// Queue uploads in their own ExecuteCommandLists call. Both reserved buffers
+/// promote from COMMON for copies and decay before the drawing lists execute.
+///
+/// Nothing waits for an upload before the CPU refreshes the CPU side again.
+/// A refresh that lands before the card has read the bytes gives the card
+/// side newer bytes, as one-sided sparse windows give them to shaders in the
+/// air (the CPU side is what they read); what the refresh changed is in the
+/// dirty runs again and goes up with the next submission. A wait for every
+/// upload at every submission (as first written, 2026-11-30) would have
+/// held the submitting thread behind all the card's work before it, about
+/// 17 times a frame.
+pub(crate) fn upload(host: &Host) -> windows::core::Result<()> {
+    let mut copies = Vec::new();
+    for shadow in card_windows() {
+        let backing = shadow.sparse.as_ref().unwrap();
+        let card = backing.card.as_ref().unwrap();
+        if shadow.written() {
+            if backing.alias_for_writes(host, &shadow, card) {
+                crate::host::retire(shadow);
+            }
+            continue;
+        }
+        let mut state = card.state.lock().unwrap_or_else(|e| e.into_inner());
+        let runs = copy_runs(std::mem::take(&mut state.dirty), |i| state.tiles[i].vram());
+        drop(state);
+        if !runs.is_empty() {
+            copies.push((shadow, runs));
+        }
+    }
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = 0;
+    let mut calls = 0;
+    // SAFETY: the submission lock orders mappings, uploads and draws, and
+    // retirement holds the list, allocator, and resources through the fence.
+    unsafe {
+        if UPLOAD_FENCE.get().is_none() {
+            let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let _ = UPLOAD_FENCE.set(fence);
+        }
+        let fence = UPLOAD_FENCE.get().unwrap();
+        let done = fence.GetCompletedValue();
+        let mut ring = UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = match ring.iter().position(|slot| slot.done_at <= done) {
+            Some(i) => {
+                let slot = &ring[i];
+                slot.allocator.Reset()?;
+                slot.list.Reset(&slot.allocator, None)?;
+                i
+            }
+            None => {
+                let allocator: ID3D12CommandAllocator = host
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                ring.push(UploadSlot { allocator, list, done_at: u64::MAX });
+                ring.len() - 1
+            }
+        };
+        let list = ring[slot].list.clone();
+        for (shadow, runs) in &copies {
+            let cpu = &shadow.sparse.as_ref().unwrap().card.as_ref().unwrap().cpu;
+            for &(lo, hi) in runs {
+                let count = (hi - lo) as u64;
+                list.CopyBufferRegion(&shadow.buffer, lo as u64, cpu, lo as u64, count);
+                bytes += count;
+                calls += 1;
+            }
+        }
+        list.Close()?;
+        host.queue()
+            .ExecuteCommandLists(&[Some(windows::core::Interface::cast::<ID3D12CommandList>(
+                &list,
+            )?)]);
+        // The windows and their tiles stay until the submission has run.
+        crate::host::retire(copies);
+        let value = UPLOAD_VALUE.fetch_add(1, Relaxed) + 1;
+        host.queue().Signal(fence, value)?;
+        ring[slot].done_at = value;
+    }
+    let mut stats = CARD_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    stats.0 += bytes;
+    stats.1 += calls;
+    Ok(())
 }
 
 /// Queues non-overlapping tile mappings on the queue that uses the buffer.
@@ -652,6 +1099,123 @@ fn mb(bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_switch_requires_a_positive_budget() {
+        assert!(!card_requested(false, TILE as u64));
+        assert!(!card_requested(true, 0));
+        assert!(card_requested(true, TILE as u64));
+    }
+
+    #[test]
+    fn card_slots_distinguish_null_and_aliased() {
+        let alias = CardTile::mapped(None);
+        assert!(matches!(alias, CardTile::Aliased));
+        assert!(!alias.vram());
+        assert!(!CardTile::Null.vram());
+    }
+
+    #[test]
+    fn copy_runs_join_adjacent_vram_and_skip_aliased_and_null_tiles() {
+        let runs = copy_runs(
+            vec![
+                (TILE + 1, 5 * TILE - 1),
+                (4, 2 * TILE),
+                (5 * TILE, 6 * TILE),
+            ],
+            |i| matches!(i, 0 | 1 | 4 | 5),
+        );
+        assert_eq!(
+            runs,
+            [
+                (4, 2 * TILE),
+                (4 * TILE, 5 * TILE - 1),
+                (5 * TILE, 6 * TILE)
+            ]
+        );
+    }
+
+    #[test]
+    fn warp_copies_a_vram_tile_and_reads_aliased_and_null_tiles() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else {
+            eprintln!("WARP unavailable");
+            return;
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let mut shared_buffer: Option<ID3D12Resource> = None;
+        let mut card_buffer: Option<ID3D12Resource> = None;
+        // SAFETY: the query and resource creation write to test-owned storage.
+        unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .unwrap();
+            if options.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0 {
+                eprintln!("WARP has no tier 2 NULL tile reads");
+                return;
+            }
+            for buffer in [&mut shared_buffer, &mut card_buffer] {
+                device
+                    .CreateReservedResource(
+                        &desc((3 * TILE) as u64),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        buffer,
+                    )
+                    .unwrap();
+            }
+        }
+        let shared_buffer = shared_buffer.unwrap();
+        let card_buffer = card_buffer.unwrap();
+        let card_heap = Arc::new(Heap::new(&device, Pool::Card, false).unwrap());
+        let slot = CardTile::mapped(card_heap.take());
+        assert!(slot.vram());
+        let CardTile::Vram(tile) = slot else {
+            unreachable!()
+        };
+        let shared_heap = Heap::new(&device, Pool::Shared, false).unwrap();
+        let mut rig = crate::inplace::Rig::new(&device).unwrap();
+        // SAFETY: the shared tile is mapped for the CPU and idle.
+        unsafe {
+            (shared_heap.cpu as *mut u8).write_bytes(0x5a, TILE);
+            ((shared_heap.cpu + TILE) as *mut u8).write_bytes(0x35, TILE);
+        }
+        map_tiles(
+            rig.queue(),
+            &shared_buffer,
+            &shared_heap.heap,
+            &[(0, 0), (1, 1)],
+        );
+        map_tiles(
+            rig.queue(),
+            &card_buffer,
+            &card_heap.heap,
+            &[(0, tile.index)],
+        );
+        map_tiles(rig.queue(), &card_buffer, &shared_heap.heap, &[(1, 1)]);
+        rig.run(|list| {
+            // SAFETY: both buffers can promote from COMMON to their copy
+            // states. The copy touches only the first tile on each side.
+            unsafe { list.CopyBufferRegion(&card_buffer, 0, &shared_buffer, 0, TILE as u64) };
+        })
+        .unwrap();
+        for buffer in [&shared_buffer, &card_buffer] {
+            let read = rig.fetch(buffer, 0, 3 * TILE).unwrap();
+            assert!(read[..TILE].iter().all(|&byte| byte == 0x5a));
+            assert!(read[TILE..2 * TILE].iter().all(|&byte| byte == 0x35));
+            assert!(read[2 * TILE..].iter().all(|&byte| byte == 0));
+        }
+        // A late write declaration replaces the VRAM mapping in place.
+        let gpu = unsafe { card_buffer.GetGPUVirtualAddress() };
+        map_tiles(rig.queue(), &card_buffer, &shared_heap.heap, &[(0, 0)]);
+        rig.store(&card_buffer, 0, &[0x42; 4]).unwrap();
+        assert_eq!(unsafe { card_buffer.GetGPUVirtualAddress() }, gpu);
+        assert_eq!(rig.fetch(&shared_buffer, 0, 4).unwrap(), [0x42; 4]);
+    }
 
     #[test]
     fn pool_properties_select_shared_write_back_or_gpu_upload() {

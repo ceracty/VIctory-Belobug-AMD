@@ -6008,6 +6008,7 @@ impl Host {
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
+            crate::sparse_windows::note_write(*at as u64, *len as u64);
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
@@ -6032,6 +6033,9 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         crate::sparse_windows::prepare(self);
+        if let Err(error) = crate::sparse_windows::upload(self) {
+            fail(format_args!("sparse card window upload could not be recorded ({error})"));
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7768,8 +7772,9 @@ impl HostList {
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
                     // ours did not change.
-                    if send::own() {
-                        crate::shadow::send_copied(dst, len);
+                    let dense = send::own();
+                    if dense || crate::sparse_windows::card_on() {
+                        crate::shadow::send_copied(dst, len, dense);
                     }
                     (started, len)
                 }
@@ -9657,7 +9662,7 @@ impl Meter {
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                      {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{sparse_windows}",
-                    sparse_windows = crate::sparse_windows::frame_line(),
+                    sparse_windows = crate::sparse_windows::frame_line(frames),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
