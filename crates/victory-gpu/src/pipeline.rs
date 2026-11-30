@@ -139,6 +139,10 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether its code can write what another command may read: buffers,
+    /// textures, the global data share ([`writes_views`]); true when its code
+    /// is not known.
+    pub(crate) writes_views: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
     /// Whether it stores through a view it picks from the heap by an index,
@@ -216,6 +220,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let writes_views = programs.is_empty() || programs.iter().any(writes_views);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
@@ -238,8 +243,42 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         used,
         tables,
         stores,
+        writes_views,
         stores_by_address,
         picks: Default::default(),
+    })
+}
+
+/// Whether a console program can write anything another command may read:
+/// a store or atomic to buffer memory ([`stores`]), to a texture (image
+/// stores and atomics), to the global data share or its counters, or code
+/// that is not all known. A draw whose programs write nothing of this only
+/// reads what shaders share (`crate::host::rec::lazy_on`).
+#[cfg(windows)]
+fn writes_views(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        let has = |n: &str, part: &str| n.contains(part);
+        match i.encoding {
+            // Any access by raw address: a load of a page that is not there
+            // writes the translation's fault notes (a store of ours to a view
+            // shaders share, `victory_shader` `SLOT_FAULTS`).
+            Encoding::Flat | Encoding::Global => true,
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem | Encoding::Mimg => {
+                name.is_none_or(|n| (has(n, "store") || has(n, "atomic")) && !has(n, "scratch"))
+            }
+            // The global data share (the GDS bit) and its ordered counters.
+            Encoding::Ds => {
+                i.words.first().is_some_and(|w| w >> 17 & 1 == 1)
+                    || name.is_none_or(|n| ["gws", "append", "consume", "ordered", "gds"].iter().any(|p| has(n, p)))
+            }
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
     })
 }
 

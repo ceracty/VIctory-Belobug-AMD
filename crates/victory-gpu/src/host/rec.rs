@@ -46,11 +46,168 @@ pub(crate) struct Rec {
     lane: super::alloc::Lane,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// With [`lazy_on`]: a title barrier (a global unordered-access barrier,
+    /// `crate::list` `barrier_groups`) waits here for the first command that
+    /// needs it; and whether anything was accessed, and written, since the
+    /// last such barrier went to the list (both true at the start: unknown).
+    global: AtomicBool,
+    accessed: AtomicBool,
+    written: AtomicBool,
+}
+
+/// Whether the title's barriers go to the list only when a command needs
+/// them (`VICTORY_UAV_BARRIER_SKIP=1`).
+///
+/// Every title barrier call is a global unordered-access barrier
+/// (`crate::list` `barrier_groups`): the host's state changes order
+/// textures, so what the barrier gives is the order of shader accesses to
+/// buffers, which the host does not track by state. Run 2026-11-29 22:04: the
+/// card works ~93 ms a frame and the title asks for ~800 of them; each makes
+/// the card finish all work before it.
+///
+/// Held, a barrier goes to the list before the first command that needs it:
+/// one that may write (a dispatch, a draw whose shaders can store or with
+/// unordered views, anything not known) if anything was accessed since the
+/// last barrier that went (a write after a read or a write); one that only
+/// reads ([`Rec::reading`]) if something was written since (a read after a
+/// write). One that may write with nothing accessed since makes the held
+/// barrier unneeded: nothing before it is left to order. A list begins
+/// unknown (lists of one submission may overlap on the card), a held barrier
+/// goes before any other barrier, and at the list's close.
+pub(crate) fn lazy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_BARRIER_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: title barriers asked for, made, and found
+/// unneeded ([`lazy_on`]).
+pub(crate) static LAZY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// What a held title barrier does before a command ([`lazy_on`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// It goes to the list now.
+    Emit,
+    /// It is not needed: nothing since the last barrier is left to order.
+    Drop,
+    /// It waits for a later command.
+    Keep,
+}
+
+/// [`Step`] for a command that may write (`write`) or only reads, with
+/// something `accessed` and `written` since the last barrier that went.
+fn held_barrier(accessed: bool, written: bool, write: bool) -> Step {
+    match (write, accessed, written) {
+        // A write after a read or a write; a read after a write.
+        (true, true, _) | (false, _, true) => Step::Emit,
+        // A write with nothing before it since the last barrier.
+        (true, false, _) => Step::Drop,
+        // A read after reads: a later write may still need it.
+        (false, _, false) => Step::Keep,
+    }
+}
+
+/// A global unordered-access barrier.
+fn global_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    }
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList, lane: super::alloc::Lane) -> Self {
-        Self { list, lane, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            lane,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held(Vec::new())),
+            global: AtomicBool::new(false),
+            accessed: AtomicBool::new(true),
+            written: AtomicBool::new(true),
+        }
+    }
+
+    /// A title barrier ([`lazy_on`]): held until a command needs it, or
+    /// recorded now.
+    ///
+    /// # Safety
+    /// An open list.
+    pub(crate) unsafe fn title_barrier(&self) {
+        LAZY[0].fetch_add(1, Relaxed);
+        if lazy_on() {
+            self.global.store(true, Relaxed);
+            return;
+        }
+        LAZY[1].fetch_add(1, Relaxed);
+        // SAFETY: the caller's; no resource named.
+        unsafe { self.barriers(&[global_barrier()]) };
+    }
+
+    /// The held title barrier goes to the list (where barriers go), and
+    /// what was accessed before it is ordered.
+    fn emit_global(&self) {
+        if !self.global.swap(false, Relaxed) {
+            return;
+        }
+        LAZY[1].fetch_add(1, Relaxed);
+        self.accessed.store(false, Relaxed);
+        self.written.store(false, Relaxed);
+        // SAFETY: an open list (a held barrier was asked for on it); no
+        // resource named.
+        unsafe { self.barriers_now(&[global_barrier()]) };
+    }
+
+    /// A command that may write (`write`) or only reads is about to go to
+    /// the list: the held barrier first if it needs one ([`lazy_on`]).
+    fn command(&self, write: bool) {
+        if !lazy_on() {
+            return;
+        }
+        if self.global.load(Relaxed) {
+            match held_barrier(self.accessed.load(Relaxed), self.written.load(Relaxed), write) {
+                Step::Emit => self.emit_global(),
+                Step::Drop => {
+                    self.global.store(false, Relaxed);
+                    LAZY[2].fetch_add(1, Relaxed);
+                }
+                Step::Keep => {}
+            }
+        }
+        self.accessed.store(true, Relaxed);
+        if write {
+            self.written.store(true, Relaxed);
+        }
+    }
+
+    /// The list, for a command that only reads what shaders access (a draw
+    /// whose shaders store nothing and have no unordered views).
+    pub(crate) fn reading(&self) -> &ID3D12GraphicsCommandList {
+        self.command(false);
+        self.ready()
+    }
+
+    /// The list, for a command that accesses nothing shaders touch (state:
+    /// the pipeline, root arguments, tables, vertex and index buffers,
+    /// viewports, targets).
+    pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
+        self.ready()
+    }
+
+    /// Before the list is closed: a barrier still held goes to it.
+    pub(crate) fn finish(&self) {
+        self.emit_global();
+    }
+
+    /// The list, with what is held recorded first.
+    fn ready(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.open()
     }
 
     /// The list, opened on a shared allocator if it was reset since its
@@ -80,6 +237,10 @@ impl Rec {
         // What was held belonged to the recording let go.
         self.held.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
         self.any.store(false, Relaxed);
+        // A new recording begins unknown.
+        self.global.store(false, Relaxed);
+        self.accessed.store(true, Relaxed);
+        self.written.store(true, Relaxed);
         // SAFETY: the caller's.
         unsafe { self.lane.reset(&self.list) }
     }
@@ -92,6 +253,17 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
+        // A held title barrier keeps its place in front of these.
+        self.emit_global();
+        // SAFETY: the caller's.
+        unsafe { self.barriers_now(barriers) }
+    }
+
+    /// [`Rec::barriers`] behind any held title barrier.
+    ///
+    /// # Safety
+    /// As `ResourceBarrier`'s: an open list, live resources.
+    unsafe fn barriers_now(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
         if !on() {
             // (What was held while it was on goes first.)
             if self.any.load(Relaxed) {
@@ -148,12 +320,11 @@ fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
 impl std::ops::Deref for Rec {
     type Target = ID3D12GraphicsCommandList;
 
-    /// The list, with what is held recorded first.
+    /// The list, with what is held recorded first. Any use not known to be
+    /// harmless counts as one that may write ([`lazy_on`]).
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
-        self.open()
+        self.command(true);
+        self.ready()
     }
 }
 
@@ -164,5 +335,33 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
         );
+    }
+    let [title, made, unneeded] = [0, 1, 2].map(|i| LAZY[i].swap(0, Relaxed) as f64 / frames);
+    if title > 0.0 {
+        tracing::info!(
+            "title barriers per frame (VICTORY_UAV_BARRIER_SKIP: {}): {title:.0} asked for, {made:.0} made, \
+             {unneeded:.0} found unneeded (nothing accessed since the last one before a write)",
+            lazy_on()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Step, held_barrier};
+
+    #[test]
+    fn a_held_barrier_goes_before_the_first_command_that_needs_it() {
+        // A list begins unknown (accessed and written): the first command,
+        // read or write, has the barrier.
+        assert_eq!(held_barrier(true, true, false), Step::Emit);
+        assert_eq!(held_barrier(true, true, true), Step::Emit);
+        // Reads after the last barrier, then a write: write after read.
+        assert_eq!(held_barrier(true, false, true), Step::Emit);
+        // Reads after reads: kept for a later write.
+        assert_eq!(held_barrier(true, false, false), Step::Keep);
+        assert_eq!(held_barrier(false, false, false), Step::Keep);
+        // A write with nothing accessed since the last barrier: nothing to order.
+        assert_eq!(held_barrier(false, false, true), Step::Drop);
     }
 }

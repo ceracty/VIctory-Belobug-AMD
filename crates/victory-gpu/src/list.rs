@@ -2193,12 +2193,11 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // A global unordered-access barrier, held until a command needs it
+        // with `VICTORY_UAV_BARRIER_SKIP=1` (`crate::host::rec::lazy_on`).
         // SAFETY: an open list.
-        unsafe { list.list.barriers(&[barrier]) };
+        unsafe { list.list.title_barrier() };
     }
     #[cfg(not(windows))]
     let _ = (this, count);
