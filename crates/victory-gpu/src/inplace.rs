@@ -1370,6 +1370,7 @@ fn shared_window_census(seconds: u64) {
     let mapping = crate::watch::title_memory_reading();
     let v = views();
     let mut backing = [0u64; 4];
+    let mut pages = WindowPages::default();
     let mut offsets: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
     for &(start, len) in &spans {
         let (start, end) = (start as usize, (start + len) as usize);
@@ -1380,6 +1381,7 @@ fn shared_window_census(seconds: u64) {
             _ => 3,
         };
         backing[kind] += len;
+        pages.add_window(start, end);
         let first = v.views.range(..=start).next_back().map_or(start, |(&first, _)| first);
         for (&at, &(bytes, section, offset)) in v.views.range(first..end) {
             let from = at.max(start);
@@ -1391,24 +1393,236 @@ fn shared_window_census(seconds: u64) {
     }
     drop(v);
     drop(mapping);
-    let coverage: u64 = offsets.values_mut().map(|ranges| {
-        ranges.sort_unstable();
-        let mut end = 0;
-        ranges.iter().map(|&(from, to)| {
-            let added = to.saturating_sub(from.max(end));
-            end = end.max(to);
-            added
-        }).sum::<u64>()
-    }).sum();
+    let (coverage, aliases, excess) = section_coverage(offsets);
     tracing::info!(
         "in place census ({seconds}s): {} shared-buffer windows, capacity {} bytes; contiguous section {} bytes, scattered section {} bytes, private committed {} bytes, mixed/hole/unknown {} bytes; deduplicated section-offset coverage {coverage} bytes",
         spans.len(), backing.iter().sum::<u64>(), backing[0], backing[1], backing[2], backing[3]
     );
+    tracing::info!(
+        "in place census ({seconds}s): 64 KiB pages, {} committed bytes, {} not committed bytes, {} unknown bytes; {} bytes of tiles intersect committed memory; {aliases} aliased section-offset bytes, {excess} duplicate bytes beyond first coverage",
+        pages.committed, pages.holes, pages.unknown, pages.tiles
+    );
+}
+
+/// The 2026-11-30 run counted a whole mixed window as unknown. Count its
+/// Windows regions separately: even one committed OS page costs a whole
+/// 64 KiB tile, but the remaining bytes in that tile are still holes.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct WindowPages {
+    committed: u64,
+    holes: u64,
+    unknown: u64,
+    tiles: u64,
+}
+
+impl WindowPages {
+    fn add_window(&mut self, start: usize, end: usize) {
+        let mut at = start;
+        let mut tile_end = 0;
+        while at < end {
+            // SAFETY: VirtualQuery fills a plain out parameter. It does
+            // not access the title bytes or change their protection.
+            let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let queried = unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            let next = end.min((info.BaseAddress as usize).saturating_add(info.RegionSize));
+            if queried == 0 || next <= at {
+                // A failed query does not establish that the bytes are holes.
+                self.unknown += (end - at) as u64;
+                break;
+            }
+            self.add_region(at - start, next - start, info.State, &mut tile_end);
+            at = next;
+        }
+    }
+
+    fn add_region(&mut self, from: usize, to: usize, state: mem::VIRTUAL_ALLOCATION_TYPE, tile_end: &mut usize) {
+        let bytes = (to - from) as u64;
+        match state {
+            mem::MEM_COMMIT => {
+                self.committed += bytes;
+                let first = (from / K64).max(*tile_end);
+                let last = to.div_ceil(K64);
+                self.tiles += (last.saturating_sub(first) * K64) as u64;
+                *tile_end = last;
+            }
+            mem::MEM_RESERVE | mem::MEM_FREE => self.holes += bytes,
+            _ => self.unknown += bytes,
+        }
+    }
+}
+
+/// Sweep section offsets independently. An overlap counts once as aliased
+/// even if three or more windows or title addresses cover it. The excess
+/// counts each extra occurrence and gives the difference from the union.
+fn section_coverage(offsets: BTreeMap<usize, Vec<(u64, u64)>>) -> (u64, u64, u64) {
+    let (mut coverage, mut aliases, mut excess) = (0, 0, 0);
+    for ranges in offsets.into_values() {
+        let mut edges = Vec::with_capacity(ranges.len() * 2);
+        for (from, to) in ranges {
+            edges.push((from, 1i64));
+            edges.push((to, -1));
+        }
+        edges.sort_unstable_by_key(|&(at, _)| at);
+        let (mut before, mut count) = (0, 0);
+        for (at, change) in edges {
+            let bytes = at - before;
+            if count > 0 {
+                coverage += bytes;
+            }
+            if count > 1 {
+                aliases += bytes;
+                excess += bytes * (count - 1) as u64;
+            }
+            before = at;
+            count += change;
+        }
+    }
+    (coverage, aliases, excess)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_tiles_count_committed_bytes_and_charge_each_tile_once() {
+        let mut pages = WindowPages::default();
+        let mut tile_end = 0;
+        pages.add_region(0, 4096, mem::MEM_COMMIT, &mut tile_end);
+        pages.add_region(4096, 8192, mem::MEM_RESERVE, &mut tile_end);
+        pages.add_region(8192, K64 + 4096, mem::MEM_COMMIT, &mut tile_end);
+        pages.add_region(K64 + 4096, 3 * K64, mem::MEM_FREE, &mut tile_end);
+        assert_eq!(pages, WindowPages {
+            committed: K64 as u64,
+            holes: 2 * K64 as u64,
+            unknown: 0,
+            tiles: 2 * K64 as u64,
+        });
+    }
+
+    #[test]
+    fn aliases_count_overlap_once_and_excess_counts_each_extra_copy() {
+        let offsets = BTreeMap::from([
+            (7, vec![(0, 64), (0, 64), (32, 96), (96, 128)]),
+            (8, vec![(0, 64)]),
+        ]);
+        assert_eq!(section_coverage(offsets), (192, 64, 96));
+    }
+
+    /// Isolate the 2026-11-30 sparse-window backing experiment from the
+    /// host queue and its live descriptors. CPU writes through a placed
+    /// alias must reach the reserved buffer, with the next tile still NULL.
+    #[test]
+    fn warp_sparse_buffer_reads_a_cpu_written_tile_and_a_null_tile() {
+        use std::mem::ManuallyDrop;
+
+        struct TitleMemory(*mut std::ffi::c_void);
+        impl Drop for TitleMemory {
+            fn drop(&mut self) {
+                // SAFETY: the test owns this reservation.
+                unsafe { mem::VirtualFree(self.0, 0, mem::MEM_RELEASE) };
+            }
+        }
+
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else {
+            eprintln!("WARP unavailable");
+            return;
+        };
+        // SAFETY: this device, queue, heap and both buffers belong to the
+        // test. Only the first tile overlaps, and the CPU writes before
+        // the GPU uses either resource. Rig waits before we release them.
+        unsafe {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            ).unwrap();
+            if options.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0 {
+                eprintln!("WARP has no tier 2 NULL tile reads");
+                return;
+            }
+            let mut sparse: Option<ID3D12Resource> = None;
+            let desc = buffer_desc((2 * K64) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if let Err(error) = device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut sparse) {
+                eprintln!("WARP refused the reserved UAV buffer: {error}");
+                return;
+            }
+            let sparse = sparse.unwrap();
+            let title = mem::VirtualAlloc(std::ptr::null(), 2 * K64, mem::MEM_RESERVE, mem::PAGE_NOACCESS);
+            assert!(!title.is_null());
+            let title = TitleMemory(title);
+            assert_eq!(mem::VirtualAlloc(title.0, K64, mem::MEM_COMMIT, mem::PAGE_READWRITE), title.0);
+            let mut pages = WindowPages::default();
+            pages.add_window(title.0 as usize, title.0 as usize + 2 * K64);
+            assert_eq!(pages, WindowPages {
+                committed: K64 as u64,
+                holes: K64 as u64,
+                unknown: 0,
+                tiles: K64 as u64,
+            });
+            let bytes = std::slice::from_raw_parts_mut(title.0.cast::<u8>(), K64);
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = (i % 251 + 1) as u8;
+            }
+            let heap: ID3D12Heap = {
+                let mut heap = None;
+                device.CreateHeap(&D3D12_HEAP_DESC {
+                    SizeInBytes: K64 as u64,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        CreationNodeMask: 1,
+                        VisibleNodeMask: 1,
+                    },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    ..Default::default()
+                }, &mut heap).unwrap();
+                heap.unwrap()
+            };
+            let mut placed: Option<ID3D12Resource> = None;
+            device.CreatePlacedResource(
+                &heap, 0, &buffer_desc(K64 as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON, None, &mut placed,
+            ).unwrap();
+            let placed = placed.unwrap();
+            let mut mapping = std::ptr::null_mut();
+            placed.Map(0, None, Some(&mut mapping)).unwrap();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.cast::<u8>(), K64);
+
+            let mut rig = Rig::new(&device).unwrap();
+            let origin = D3D12_TILED_RESOURCE_COORDINATE::default();
+            let one = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+            let offset = 0;
+            let count = 1;
+            rig.queue.UpdateTileMappings(
+                &sparse, 1, Some(&origin), Some(&one), &heap, 1,
+                None, Some(&offset), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: ManuallyDrop::new(Some(placed.clone())),
+                        pResourceAfter: ManuallyDrop::new(Some(sparse.clone())),
+                    }),
+                },
+            };
+            let barriers = [barrier];
+            let result = rig.run(|list| list.ResourceBarrier(&barriers));
+            let mut alias = ManuallyDrop::into_inner(std::ptr::read(&barriers[0].Anonymous.Aliasing));
+            ManuallyDrop::drop(&mut alias.pResourceBefore);
+            ManuallyDrop::drop(&mut alias.pResourceAfter);
+            result.unwrap();
+            let read = rig.fetch(&sparse, 0, 2 * K64).unwrap();
+            placed.Unmap(0, None);
+            assert_eq!(&read[..K64], bytes);
+            assert!(read[K64..].iter().all(|&byte| byte == 0));
+        }
+    }
 
     #[test]
     fn the_cap_counts_each_heap_until_its_charge_is_dropped() {
