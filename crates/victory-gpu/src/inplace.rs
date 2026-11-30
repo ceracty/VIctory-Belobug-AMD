@@ -719,6 +719,11 @@ impl Drop for Rig {
 }
 
 impl Rig {
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
     pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
         // SAFETY: plain creation of objects of our own.
         unsafe {

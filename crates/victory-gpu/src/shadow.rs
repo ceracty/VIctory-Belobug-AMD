@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{HostList, host};
+use crate::host::{Host, HostList, host};
 use crate::watch::PAGE;
 
 /// A title buffer's host copy.
@@ -266,7 +266,7 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
     let buf = CARD_BYTES[0].load(Ordering::Relaxed)
         + CARD_BYTES[1].load(Ordering::Relaxed)
         + win
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + window_bar_bytes();
     [buf, bvh]
 }
 
@@ -339,7 +339,7 @@ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + window_bar_bytes()
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
@@ -352,7 +352,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + window_bar_bytes();
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -511,7 +511,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
-fn window_mapped_most() -> u64 {
+pub(crate) fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
@@ -525,9 +525,37 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// through the bus ([`window_mapped_most`], `VICTORY_WINDOWS_BAR_MB`); the
 /// other windows are copies in the PC's memory (some with a side on the
 /// card too), or the title's own memory (in place).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn window_bar_bytes() -> u64 {
     WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn charge_bar(size: u64) -> bool {
+    let limit = window_mapped_most();
+    WINDOW_MAPPED_BYTES
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(size).filter(|&total| total <= limit)
+        })
+        .is_ok()
+}
+
+pub(crate) fn release_bar(size: u64) {
+    WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+}
+
+pub(crate) fn sparse_bar_room(host: &Host, growth: u64) -> bool {
+    if growth != 0 && crate::residency::pressured() {
+        return false;
+    }
+    let limit = if crate::lowvram::on() {
+        80.min(crate::lowvram::line())
+    } else {
+        80
+    };
+    host.video_memory().is_none_or(|[budget, used, ..]| {
+        used.saturating_add(growth)
+            .saturating_add(crate::resource::targets_room_kept())
+            <= budget / 100 * limit
+    })
 }
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
@@ -547,13 +575,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
-    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    if !charge_bar(size) {
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        release_bar(size);
     }
     made
 }
@@ -2692,7 +2719,7 @@ impl Drop for Shadow {
         }
         let window = self.window;
         if self.mapped {
-            WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            release_bar(self.len);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -5890,10 +5917,37 @@ fn make_loose(
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    use crate::sparse_windows::{self, Backing, Dense, Pool};
+    let mut install_sparse = |buffer: ID3D12Resource, backing| {
+        crate::host::name(&buffer, || format!("sparse title memory {start:#x}+{len:#x}"));
+        // SAFETY: a live reserved buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.window = true;
+        shadow.sparse = Some(backing);
+        let shadow = Arc::new(shadow);
+        sparse_windows::register(&shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        shadow
+    };
+    let host = host()?;
+    let sparse_bar = sparse_windows::bar_on() && window_mapped_most() != 0 && host.mapped_card_memory();
+    let dense_bar = if sparse_bar {
+        match Backing::new(host, start as usize, len as usize, Pool::Bar) {
+            Ok((buffer, backing)) => return Some(install_sparse(buffer, backing)),
+            Err(Dense::Unsupported | Dense::Query) if sparse_bar_room(host, len) => {
+                window_mapped_for(len)
+            }
+            Err(_) => None,
+        }
+    } else {
+        window_mapped_for(len)
+    };
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
-        if crate::sparse_windows::on() {
-            crate::sparse_windows::dense(crate::sparse_windows::Dense::Bar);
+    if let Some((buffer, data)) = dense_bar {
+        if sparse_windows::on() {
+            sparse_windows::dense(Dense::Bar);
         }
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
@@ -5916,30 +5970,17 @@ fn make_loose(
         WINDOWS_REFUSED[1].fetch_add(len, Ordering::Relaxed);
         return None;
     }
-    if crate::sparse_windows::on() {
-        use crate::sparse_windows::{self, Backing, Dense};
+    if sparse_windows::on() {
         if window_card_most() != 0 || windows_own() {
             sparse_windows::dense(Dense::Card);
         } else {
-            match Backing::new(host()?, start as usize, len as usize) {
-                Ok((buffer, backing)) => {
-                    crate::host::name(&buffer, || format!("sparse title memory {start:#x}+{len:#x}"));
-                    // SAFETY: a live reserved buffer.
-                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                    let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
-                    shadow.window = true;
-                    shadow.sparse = Some(backing);
-                    let shadow = Arc::new(shadow);
-                    sparse_windows::register(&shadow);
-                    note(&shadow);
-                    map.insert((start, len), shadow.clone());
-                    return Some(shadow);
-                }
+            match Backing::new(host, start as usize, len as usize, Pool::Shared) {
+                Ok((buffer, backing)) => return Some(install_sparse(buffer, backing)),
                 Err(reason) => sparse_windows::dense(reason),
             }
         }
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data) = host.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.

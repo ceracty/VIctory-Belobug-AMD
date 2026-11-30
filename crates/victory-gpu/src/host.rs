@@ -10301,21 +10301,23 @@ impl Host {
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS16,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
+            let supported = Self::supports_gpu_upload(&self.device);
             tracing::info!(supported, "card memory the CPU maps");
             supported
         })
+    }
+
+    pub(crate) fn supports_gpu_upload(device: &ID3D12Device) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: writes `options` of the given size.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        ok.is_ok() && options.GPUUploadHeapSupported.as_bool()
     }
 
     /// A buffer in the card's own memory that the CPU maps, shaders read and
