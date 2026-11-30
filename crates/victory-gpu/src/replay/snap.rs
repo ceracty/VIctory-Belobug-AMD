@@ -21,9 +21,26 @@ use super::wire::{
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 
-/// A read-back buffer contents go through, and how many there are.
-const STAGING: u64 = 256 << 20;
-const STAGINGS: usize = 4;
+/// The bytes of a read-back buffer contents go through (256 MiB;
+/// `VICTORY_RECORD_STAGING_MB`, 32 to 256), and how many there are (4;
+/// `VICTORY_RECORD_STAGINGS`, 1 to 4). On a PC whose memory the title nearly
+/// fills, 1 GiB of them could not be made (run 2026-11-29 22:29: the capture
+/// failed with too little memory).
+fn staging() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_RECORD_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        // (At least a piece of a buffer, `PIECE`.)
+        mb.clamp(32, 256) << 20
+    })
+}
+
+fn stagings() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_RECORD_STAGINGS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4).clamp(1, 4)
+    })
+}
 /// The most of a buffer in one piece.
 const PIECE: u64 = 32 << 20;
 /// What the CPU changes is kept in units of.
@@ -116,7 +133,19 @@ fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Syn
     r.watching.store(false, Ordering::SeqCst);
     r.arm(false);
     let held = std::mem::take(&mut *lock(&r.held));
-    drop(held);
+    let_go(held);
+}
+
+/// Lets go of the references the recorder took on the title's resources
+/// ([`Capture::start`]) behind the submissions that may still use them: of a
+/// resource the title let go meanwhile, the recorder's is the last, and
+/// dropped at once it ended the resource under lists sent before (run
+/// 2026-11-29 22:29: a capture that failed for memory, then the device was
+/// removed half a second later).
+fn let_go<T: 'static>(held: impl IntoIterator<Item = (u32, T)>) {
+    for (_, resource) in held {
+        crate::host::retire(resource);
+    }
 }
 
 pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
@@ -184,8 +213,11 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
         Stage::Capturing(_) | Stage::Done => {}
     }
     drop(phase);
-    // What was kept alive goes without a lock held.
-    drop(finished);
+    // What was kept alive goes without a lock held, behind what may use it.
+    if let Some((capture, held)) = finished {
+        drop(capture);
+        let_go(held);
+    }
 }
 
 /// What a submission reads of buffers, by id: parts of them (copied from),
@@ -490,7 +522,7 @@ impl Capture {
             let (_, total) = gpu::footprints(&device, &desc, 0, res.subs);
             if total == u64::MAX {
                 r.problem("contents of a texture without a copyable layout are not in the capture");
-            } else if total <= STAGING {
+            } else if total <= staging() {
                 pieces.push(Piece {
                     res: res.clone(),
                     first: 0,
@@ -501,7 +533,7 @@ impl Capture {
             } else {
                 for sub in 0..res.subs {
                     let (_, len) = gpu::footprints(&device, &desc, sub, 1);
-                    if len <= STAGING {
+                    if len <= staging() {
                         pieces.push(Piece {
                             res: res.clone(),
                             first: u64::from(sub),
@@ -522,7 +554,7 @@ impl Capture {
         let mut at = 0u64;
         for mut p in pieces {
             at = at.next_multiple_of(512);
-            if at + p.len > STAGING {
+            if at + p.len > staging() {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -532,12 +564,13 @@ impl Capture {
                 b.push(p);
             }
         }
+        let count = stagings().min(batches.len());
         let mut stagings = Vec::new();
-        for _ in 0..STAGINGS.min(batches.len()) {
+        for _ in 0..count {
             stagings.push(gpu::buffer(
                 &device,
                 D3D12_HEAP_TYPE_READBACK,
-                STAGING,
+                staging(),
                 D3D12_RESOURCE_FLAG_NONE,
             )?);
         }
@@ -649,7 +682,7 @@ impl Capture {
                 let i = match room {
                     Some(i) => i,
                     None => {
-                        let len = STAGING.max(size as u64);
+                        let len = staging().max(size as u64);
                         let (b, data) = gpu::buffer(
                             &self.worker.device,
                             D3D12_HEAP_TYPE_READBACK,
