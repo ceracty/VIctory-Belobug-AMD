@@ -6,10 +6,11 @@
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
 //! around each submission.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 
 use super::Host;
 
@@ -64,7 +65,7 @@ impl Sums {
     }
 }
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
 }
@@ -194,10 +195,18 @@ pub(super) fn line(frames: f64) {
         }
         (s.0, s.1) = (0, 0);
     }
-    let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(spans)) = made.as_mut() else {
-        return;
-    };
+    {
+        let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(spans)) = made.as_mut() {
+            submission_line(spans, frames);
+        }
+    }
+    if on() {
+        pass_line(frames);
+    }
+}
+
+fn submission_line(spans: &mut Spans, frames: f64) {
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
@@ -208,6 +217,249 @@ pub(super) fn line(frames: f64) {
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms
     );
+}
+
+/// The translator's passes on the drawing queue, in the order shown on
+/// the frame-rate line.
+#[derive(Clone, Copy)]
+pub(crate) enum Work {
+    Clamp,
+    HashCompare,
+    CardSteps,
+    Copy,
+}
+
+const PAIRS: u32 = 16384;
+/// Let several frames of submissions pass before reading a result. The
+/// signal on its own queue must also have completed, regardless of its age.
+const PASS_AGE: u64 = 128;
+
+struct Passes {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    data: usize,
+    ticks_per_ms: f64,
+    free: VecDeque<u32>,
+    lists: HashMap<usize, Recording>,
+    retired: Vec<Recording>,
+    serial: u64,
+    sums: [(u64, u64); 4],
+    missed: u64,
+}
+
+#[derive(Default)]
+struct Recording {
+    pairs: Vec<(u32, Work)>,
+    /// A list can be sent again without being recorded anew. Its queries
+    /// then overwrite the same slots, so only the latest unread run counts.
+    sent: Option<(ID3D12Fence, u64, u64)>,
+}
+
+static PASSES: Mutex<Option<Option<Passes>>> = Mutex::new(None);
+
+/// A recording is seen through the graphics interface when stamped and
+/// the command-list interface when submitted. Use its COM identity.
+fn list_key(list: &impl Interface) -> Option<usize> {
+    list.cast::<IUnknown>().ok().map(|id| id.as_raw() as usize)
+}
+
+impl Passes {
+    fn new(host: &Host) -> windows::core::Result<Self> {
+        // SAFETY: a direct-queue timestamp heap and a mapped read-back
+        // buffer large enough for two u64s per slot.
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            host.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2 * PAIRS,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )?;
+            let heap = heap.ok_or_else(windows::core::Error::empty)?;
+            let back = host.read_back_buffer(16 * u64::from(PAIRS)).ok_or_else(windows::core::Error::empty)?;
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data))?;
+            Ok(Self {
+                heap,
+                back,
+                data: data as usize,
+                ticks_per_ms: host.queue.GetTimestampFrequency()? as f64 / 1000.0,
+                free: (0..PAIRS).collect(),
+                lists: HashMap::new(),
+                retired: Vec::new(),
+                serial: 0,
+                sums: [(0, 0); 4],
+                missed: 0,
+            })
+        }
+    }
+
+    fn collect(&mut self) {
+        let serial = self.serial;
+        let data = self.data as *const u64;
+        let sums = &mut self.sums;
+        let read = |r: &mut Recording, sums: &mut [(u64, u64); 4]| {
+            if let Some((fence, value, at)) = &r.sent {
+                // SAFETY: the fence is alive. UINT64_MAX means device removal.
+                let done = unsafe { fence.GetCompletedValue() };
+                if serial - at < PASS_AGE || done < *value || done == u64::MAX {
+                    return false;
+                }
+                for &(i, work) in &r.pairs {
+                    // SAFETY: this pair is inside the mapping, and the
+                    // signal behind its latest writer is complete.
+                    let (start, end) = unsafe {
+                        let at = data.add(2 * i as usize);
+                        (at.read_volatile(), at.add(1).read_volatile())
+                    };
+                    if start != 0 && end >= start {
+                        let (ticks, count) = &mut sums[work as usize];
+                        *ticks += end - start;
+                        *count += 1;
+                    }
+                }
+                r.sent = None;
+            }
+            true
+        };
+        let free = &mut self.free;
+        self.retired.retain_mut(|r| {
+            if !read(r, sums) {
+                return true;
+            }
+            free.extend(r.pairs.iter().map(|&(i, _)| i));
+            false
+        });
+        for r in self.lists.values_mut() {
+            read(r, sums);
+        }
+    }
+}
+
+/// A pair in the same list as the work. Timestamps between commands on the
+/// same queue give top-of-pipe-ish deltas: they estimate cost, and can
+/// include earlier work a barrier waits for or overlap work outside the
+/// pair. They are not an accounting of exclusive shader time.
+pub(crate) struct Pass<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    slot: u32,
+}
+
+impl<'a> Pass<'a> {
+    /// The list is already open. Use the plain D3D list so adding stamps
+    /// cannot flush or reclassify any of the recorder's barriers.
+    pub(crate) fn begin(host: &Host, list: &'a ID3D12GraphicsCommandList, work: Work) -> Option<Self> {
+        if !on() {
+            return None;
+        }
+        let key = list_key(list)?;
+        let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+        let passes = made
+            .get_or_insert_with(|| {
+                Passes::new(host)
+                    .inspect_err(|e| tracing::info!(error = %e, "no stamps around our own passes"))
+                    .ok()
+            })
+            .as_mut()?;
+        let Some(slot) = passes.free.pop_front() else {
+            passes.missed += 1;
+            return None;
+        };
+        passes.lists.entry(key).or_default().pairs.push((slot, work));
+        // SAFETY: this slot belongs to this recording until it goes away,
+        // and until the queue is done with its latest use.
+        unsafe { list.EndQuery(&passes.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot) };
+        Some(Self { list, slot })
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        let made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+        let passes = made.as_ref().and_then(Option::as_ref).expect("the pass heap was made");
+        let first = 2 * self.slot;
+        // SAFETY: the same open list and live slot as at the start. Both
+        // queries have been written before they are resolved.
+        unsafe {
+            self.list.EndQuery(&passes.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
+            self.list.ResolveQueryData(&passes.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, 2, &passes.back, u64::from(first) * 8);
+        }
+    }
+}
+
+/// Before sending a group of lists, mark their latest writers so the CPU
+/// cannot read their old samples while a new execution is in flight.
+pub(super) fn submitting(lists: &[Option<ID3D12CommandList>], fence: &ID3D12Fence, value: u64) {
+    if !on() {
+        return;
+    }
+    let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(passes)) = made.as_mut() else { return };
+    passes.serial += 1;
+    for key in lists.iter().flatten().filter_map(list_key) {
+        if let Some(r) = passes.lists.get_mut(&key) {
+            if r.sent.is_some() {
+                passes.missed += r.pairs.len() as u64;
+            }
+            r.sent = Some((fence.clone(), value, passes.serial));
+        }
+    }
+    if passes.serial % 32 == 0 {
+        passes.collect();
+    }
+}
+
+/// The card's private lists are recorded anew each time, and the named
+/// signal covers this recording's only execution.
+pub(super) fn sent_once(list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) {
+    if !on() {
+        return;
+    }
+    let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(passes)) = made.as_mut()
+        && let Some(key) = list_key(list)
+        && let Some(mut r) = passes.lists.remove(&key)
+    {
+        r.sent = Some((fence.clone(), value, passes.serial));
+        passes.retired.push(r);
+    }
+}
+
+/// A title list's recording is being discarded. A slot can be used again
+/// once no recording can name it and the last execution has been sampled.
+pub(super) fn discard(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(passes)) = made.as_mut()
+        && let Some(key) = list_key(list)
+        && let Some(r) = passes.lists.remove(&key)
+    {
+        if r.sent.is_some() {
+            passes.retired.push(r);
+        } else {
+            passes.free.extend(r.pairs.into_iter().map(|(i, _)| i));
+        }
+    }
+}
+
+fn pass_line(frames: f64) {
+    let mut made = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(passes)) = made.as_mut() else { return };
+    passes.collect();
+    let [(clamp, nc), (hash, nh), (steps, ns), (copy, np)] = std::mem::take(&mut passes.sums)
+        .map(|(ticks, count)| (ticks as f64 / passes.ticks_per_ms / frames, count as f64 / frames));
+    tracing::info!(
+        "our own passes on the card per frame: clamps {clamp:.2} ms in {nc:.1}, hashes/compares {hash:.2} ms in {nh:.1}, \
+         card steps {steps:.2} ms in {ns:.1}, copies {copy:.2} ms in {np:.1}; the rest of the working time is the title's (estimate)"
+    );
+    let missed = std::mem::take(&mut passes.missed);
+    if missed > 0 {
+        tracing::info!(missed, "our pass samples missed since the last line (ring full or list sent again before its stamps were read)");
+    }
 }
 
 #[cfg(test)]

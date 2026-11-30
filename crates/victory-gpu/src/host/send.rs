@@ -334,9 +334,13 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+            if !copy.runs.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                let _pass = super::spans::Pass::begin(host, list, super::spans::Work::Copy);
+                for &(a, from, n) in &copy.runs {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                }
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -361,6 +365,9 @@ impl Own {
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
+                // Word sends scatter the upload bytes with a compute pass.
+                #[cfg(feature = "diagnostics")]
+                let _pass = super::spans::Pass::begin(host, list, super::spans::Work::Copy);
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());

@@ -83,6 +83,19 @@ pub(crate) fn lazy_on() -> bool {
 /// unneeded ([`lazy_on`]).
 pub(crate) static LAZY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Why a held title barrier went to the list.
+#[derive(Clone, Copy)]
+enum Emit {
+    Deref,
+    Dispatch,
+    Reading,
+    Barrier,
+    Finish,
+}
+
+#[cfg(feature = "diagnostics")]
+static EMITTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// What a held title barrier does before a command ([`lazy_on`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
@@ -149,11 +162,15 @@ impl Rec {
 
     /// The held title barrier goes to the list (where barriers go), and
     /// what was accessed before it is ordered.
-    fn emit_global(&self) {
+    fn emit_global(&self, _why: Emit) {
         if !self.global.swap(false, Relaxed) {
             return;
         }
         LAZY[1].fetch_add(1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if super::spans::on() {
+            EMITTED[_why as usize].fetch_add(1, Relaxed);
+        }
         self.accessed.store(false, Relaxed);
         self.written.store(false, Relaxed);
         // SAFETY: an open list (a held barrier was asked for on it); no
@@ -163,13 +180,13 @@ impl Rec {
 
     /// A command that may write (`write`) or only reads is about to go to
     /// the list: the held barrier first if it needs one ([`lazy_on`]).
-    fn command(&self, write: bool) {
+    fn command(&self, write: bool, why: Emit) {
         if !lazy_on() {
             return;
         }
         if self.global.load(Relaxed) {
             match held_barrier(self.accessed.load(Relaxed), self.written.load(Relaxed), write) {
-                Step::Emit => self.emit_global(),
+                Step::Emit => self.emit_global(why),
                 Step::Drop => {
                     self.global.store(false, Relaxed);
                     LAZY[2].fetch_add(1, Relaxed);
@@ -186,7 +203,13 @@ impl Rec {
     /// The list, for a command that only reads what shaders access (a draw
     /// whose shaders store nothing and have no unordered views).
     pub(crate) fn reading(&self) -> &ID3D12GraphicsCommandList {
-        self.command(false);
+        self.command(false, Emit::Reading);
+        self.ready()
+    }
+
+    /// A title dispatch may write, just like a use through Deref.
+    pub(crate) fn dispatching(&self) -> &ID3D12GraphicsCommandList {
+        self.command(true, Emit::Dispatch);
         self.ready()
     }
 
@@ -199,7 +222,7 @@ impl Rec {
 
     /// Before the list is closed: a barrier still held goes to it.
     pub(crate) fn finish(&self) {
-        self.emit_global();
+        self.emit_global(Emit::Finish);
     }
 
     /// The list, with what is held recorded first.
@@ -242,7 +265,10 @@ impl Rec {
         self.accessed.store(true, Relaxed);
         self.written.store(true, Relaxed);
         // SAFETY: the caller's.
-        unsafe { self.lane.reset(&self.list) }
+        unsafe { self.lane.reset(&self.list) }?;
+        #[cfg(feature = "diagnostics")]
+        super::spans::discard(&self.list);
+        Ok(())
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -254,7 +280,7 @@ impl Rec {
             return;
         }
         // A held title barrier keeps its place in front of these.
-        self.emit_global();
+        self.emit_global(Emit::Barrier);
         // SAFETY: the caller's.
         unsafe { self.barriers_now(barriers) }
     }
@@ -304,6 +330,13 @@ impl Rec {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+impl Drop for Rec {
+    fn drop(&mut self) {
+        super::spans::discard(&self.list);
+    }
+}
+
 /// The resource a state change or aliasing names (its interface pointer).
 fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
     // SAFETY: the union's member is the one `Type` says; a pointer read.
@@ -323,7 +356,7 @@ impl std::ops::Deref for Rec {
     /// The list, with what is held recorded first. Any use not known to be
     /// harmless counts as one that may write ([`lazy_on`]).
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        self.command(true);
+        self.command(true, Emit::Deref);
         self.ready()
     }
 }
@@ -337,6 +370,19 @@ pub(crate) fn line(frames: f64) {
         );
     }
     let [title, made, unneeded] = [0, 1, 2].map(|i| LAZY[i].swap(0, Relaxed) as f64 / frames);
+    #[cfg(feature = "diagnostics")]
+    if super::spans::on() {
+        let [deref, dispatch, reading, barrier, finish] = EMITTED.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+        if title > 0.0 || deref + dispatch + reading + barrier + finish > 0.0 {
+            tracing::info!(
+                "title barriers per frame (VICTORY_UAV_BARRIER_SKIP: {}): {title:.0} asked for, {made:.0} made, \
+                 {unneeded:.0} found unneeded (nothing accessed since the last one before a write); held ones emitted by \
+                 Deref {deref:.0}, dispatch {dispatch:.0}, reading after a write {reading:.0}, another barrier {barrier:.0}, finish {finish:.0}",
+                lazy_on()
+            );
+        }
+        return;
+    }
     if title > 0.0 {
         tracing::info!(
             "title barriers per frame (VICTORY_UAV_BARRIER_SKIP: {}): {title:.0} asked for, {made:.0} made, \

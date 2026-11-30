@@ -424,7 +424,7 @@ pub(crate) fn bound_ahead(
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
-/// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
+/// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
 /// indirect arguments.
 #[allow(clippy::too_many_arguments)]
@@ -439,7 +439,7 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, ahead, true);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -452,7 +452,7 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_as(
+fn record_clamp(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -461,6 +461,7 @@ fn record_clamp_as(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    _stamp: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -533,6 +534,8 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    #[cfg(feature = "diagnostics")]
+    let _pass = stamp_clamp(l, _stamp);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -552,6 +555,32 @@ fn record_clamp_as(
 }
 
 /// The batched clamp's pipeline ([`batch`]).
+#[cfg(feature = "diagnostics")]
+fn stamp_clamp(l: &ID3D12GraphicsCommandList, stamp: bool) -> Option<crate::host::spans::Pass<'_>> {
+    use crate::host::spans::{self, Pass, Work};
+
+    if !stamp || !spans::on() {
+        return None;
+    }
+    Pass::begin(crate::host::made_host()?, l, Work::Clamp)
+}
+
+// Tests also record clamps on their own devices and queues.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp(c, l, dst, budget, src, count, spec, ahead, false)
+}
+
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
@@ -602,7 +631,10 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let l = &*list.list;
+    #[cfg(feature = "diagnostics")]
+    let _pass = stamp_clamp(l, true);
+    batch::record(c, l, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))

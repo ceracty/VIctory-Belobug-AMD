@@ -319,6 +319,12 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             };
             let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
             *behind = found.map(|i| (p, i));
+            // Without placed order, an earlier step can also force the
+            // wait. Find it for the diagnostic only.
+            #[cfg(feature = "diagnostics")]
+            if !by_order && found.is_none() && super::spans::on() {
+                *behind = (0..p).find(|&i| taken[i] && in_the_way(i)).map(|i| (p, i));
+            }
             if !by_order || found.is_some() {
                 return Err(BEHIND_PLACED);
             }
@@ -686,6 +692,17 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
+        #[cfg(feature = "diagnostics")]
+        let mut behind = None;
+        #[cfg(feature = "diagnostics")]
+        let chosen = plan(&does, stage(), placed_order(), &mut behind).inspect_err(|&why| {
+            if why == BEHIND_PLACED && super::spans::on()
+                && let Some((placed, conflict)) = behind
+            {
+                note_behind_placed(&does, &steps, placed, conflict);
+            }
+        })?;
+        #[cfg(not(feature = "diagnostics"))]
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
@@ -825,7 +842,10 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            let list = &*own.list.list;
+            #[cfg(feature = "diagnostics")]
+            let _pass = super::spans::Pass::begin(self, list, super::spans::Work::CardSteps);
+            record(level == 0, list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -870,6 +890,25 @@ impl Host {
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
+    }
+}
+
+/// The placed copy and the step that forced the flight wait. Even if both
+/// are in the same list, the card steps would run before the placed copy.
+#[cfg(feature = "diagnostics")]
+fn note_behind_placed(does: &[Does], steps: &[(usize, usize)], placed: usize, conflict: usize) {
+    let Does::Placed { dst, src, len } = does[placed] else { return };
+    let Some((read, write)) = reads_writes(&does[conflict]) else { return };
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 20).then_some(n + 1)).is_ok() {
+        let kind = if matches!(does[conflict], Does::Copy { .. }) { "copy" } else { "fill" };
+        tracing::info!(
+            dst = format_args!("{dst:#x}"), src = format_args!("{src:#x}"), len, kind,
+            read = format_args!("{:#x}..{:#x}", read.0, read.1),
+            write = format_args!("{:#x}..{:#x}", write.0, write.1),
+            same_list = steps[placed].0 == steps[conflict].0,
+            "a placed copy conflicts with a card step before a flight wait"
+        );
     }
 }
 

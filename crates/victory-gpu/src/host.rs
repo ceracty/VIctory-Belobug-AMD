@@ -2308,7 +2308,9 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(_host: &Host, list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+    #[cfg(feature = "diagnostics")]
+    let _pass = (span.pieces > 0).then(|| spans::Pass::begin(_host, list, spans::Work::HashCompare)).flatten();
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
@@ -4592,7 +4594,13 @@ impl Host {
                                 ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
                             }
                         }
+                        #[cfg(feature = "diagnostics")]
+                        let mut _pass = None;
                         up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
+                            #[cfg(feature = "diagnostics")]
+                            if i == 0 {
+                                _pass = spans::Pass::begin(self, list, spans::Work::Copy);
+                            }
                             let (card, offset, _, bytes) = ranges[i];
                             list.CopyBufferRegion(card, offset, bounce, at, bytes);
                         });
@@ -4602,6 +4610,8 @@ impl Host {
                             continue;
                         };
                         if own.is_none() && up.is_none() {
+                            #[cfg(feature = "diagnostics")]
+                            let _pass = (!ranges.is_empty()).then(|| spans::Pass::begin(self, list, spans::Work::Copy)).flatten();
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -4663,7 +4673,7 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            card_pass(self, list, &run, size as u32, 0, 0);
                         }
                     }
                     list.Close()?;
@@ -4770,7 +4780,7 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        card_pass(self, list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -4785,6 +4795,19 @@ impl Host {
         }
         work.out += 1;
         Some(plan)
+    }
+
+    /// The upload ran before the submission, and the compare ran with its
+    /// last group. The submission's last signal covers both private lists.
+    #[cfg(feature = "diagnostics")]
+    fn card_passes_sent(&self, card: Option<&CardPlan>, value: u64) {
+        if spans::on()
+            && let Some(card) = card
+        {
+            for (_, (_, list)) in &card.lists {
+                spans::sent_once(list, &self.fence, value);
+            }
+        }
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
@@ -5018,9 +5041,14 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                // Copy-queue fetches need a different heap type and clock.
+                #[cfg(feature = "diagnostics")]
+                let pass = copy_queue.is_none().then(|| spans::Pass::begin(self, &list, spans::Work::Copy)).flatten();
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
+                #[cfg(feature = "diagnostics")]
+                drop(pass);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
@@ -5042,6 +5070,8 @@ impl Host {
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
+                #[cfg(feature = "diagnostics")]
+                spans::sent_once(&list, &fence, sent);
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
@@ -5327,14 +5357,20 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let pass = spans::Pass::begin(self, list, spans::Work::Copy);
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    drop(pass);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    #[cfg(feature = "diagnostics")]
+                    spans::sent_once(list, &self.fence, *submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -6015,6 +6051,8 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            #[cfg(feature = "diagnostics")]
+            spans::submitting(&lists, &self.fence, *submitted);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6034,6 +6072,8 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
+            #[cfg(feature = "diagnostics")]
+            self.card_passes_sent(card.as_ref(), *submitted);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -6076,6 +6116,8 @@ impl Host {
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            spans::submitting(group, &self.fence, *submitted);
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -6171,6 +6213,8 @@ impl Host {
         // submission, however many dispatches declared it (the world's
         // passes declare the same big ranges dozens of times).
         let copying = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        self.card_passes_sent(card.as_ref(), *submitted);
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
