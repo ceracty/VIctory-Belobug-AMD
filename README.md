@@ -1,7 +1,83 @@
-# VIctory on an RX 7900 XTX
+# VIctory — Ceracty's 16 GB fork
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
+A fork of [VIctory](https://github.com/Marvisak/VIctory) (through
+[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)),
+a compatibility layer that runs an Xbox Series title natively on Windows from
+files the user supplies. **This branch is about PCs with 16 GB of RAM and 8 GB
+of VRAM**, where the title used to page itself to death in the open world.
+
+**This repository contains no game files, keys, shader dumps or executables of
+the game, and links to none.** You need your own copy. It is not affiliated
+with or endorsed by the game's developer or publisher.
+
+## Results (self-reported)
+
+One machine: Windows 11, Intel i7-14700HX, **16 GB RAM**, **RTX 4070 Laptop
+8 GB** (hybrid with Intel UHD), Series S profile, 1080p output, ray tracing
+off, the launcher's defaults, optimized (`--release`) build.
+
+| | Before this branch | Now |
+|---|---|---|
+| Prologue | 6-15 fps | 11-15 fps, steady |
+| Open world, median | 0-4 fps (2.8 median) | **~11 fps** (10-11) |
+| Open world, worst 10% | ~0.1-0.3 fps | ~5-8 fps |
+| Disk reads for paging in the world | 20,000-100,000 /s | ~2,000 /s |
+| The card's use of the PC's RAM | 6.6 GB | 4.7 GB |
+
+The open world is now bound by the card (~76-85 ms of GPU work a frame on this
+laptop), no longer by paging.
+
+## What this branch changes
+
+- **Sparse windows** (`VICTORY_SPARSE_WINDOWS=1`): the host copies of title
+  memory that shaders read (4 MiB windows) are reserved buffers whose 64 KiB
+  tiles exist only where the title has committed pages. A census found 57% of
+  those copies were holes; on a 16 GB PC that was the paging.
+- **Memory budgets for 16 GB / 8 GB** (`VICTORY_VRAM_LOW`, upload and window
+  budgets, shared command allocators, room kept for render targets).
+- **Less waiting**: pipelines (`VICTORY_PIPELINE_WAIT_MS=50`) and texture
+  staging (`VICTORY_TEXTURE_STAGE_MS=16`) no longer stall list translation for
+  hundreds of ms a frame in the open world.
+- **Translation and GPU work**: a per-thread view cache and fewer locks
+  (`VICTORY_VIEW_CACHE`, `VICTORY_LESS_LOCKS`), exact copies of read-only views
+  on slabs in VRAM (`VICTORY_EXACT_SLAB`, `VICTORY_SLAB_VRAM`), unwatched
+  memory compared instead of copied whole, joined barriers.
+- **A launcher** (`play\Jogar.cmd`) with all of the above as defaults, the
+  game's own graphics settings in groups, a safe mode, and an optional
+  diagnostics build with the HUD (F3).
+- Diagnostics behind switches (off by default): GPU time per pass and per
+  shader, a census of window backing. Experiments that did not pay off on this
+  laptop stay in the code, off: `VICTORY_SPARSE_BAR`, `VICTORY_SPARSE_CARD`.
+
+## How to run it
+
+You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
+model 6.6, mesh shaders and tiled resources tier 2, Rust (the toolchain is
+pinned), the MSVC build tools, and your own copy of the title.
+
+```powershell
+git clone -b ceracty-16gb https://github.com/ceracty/VIctory-Belobug-AMD
+cd VIctory-Belobug-AMD
+cargo build --locked --release -p victory
+play\Jogar.cmd
+```
+
+In the launcher, pick your copy's `game_scarlett_master.exe` with
+**Procurar...** and press **Jogar**. Close other programs first: every free
+GB of RAM shows. For the HUD (F3) and detailed numbers in the log, also build
+`cargo build --locked --profile diag -p victory --features diagnostics` and
+tick **Build de diagnóstico**. If something goes wrong, try **Modo seguro**.
+
+### Em português
+
+Compile com `cargo build --locked --release -p victory`, abra `play\Jogar.cmd`,
+escolha o `game_scarlett_master.exe` da sua cópia em **Procurar...** e clique em
+**Jogar**. Feche navegador e outros programas antes: cada GB de RAM livre ajuda.
+Nenhum arquivo do jogo vem com este repositório.
+
+---
+
+The rest of this README is the upstream branch's own notes, kept as they were.
 
 ## The goal
 

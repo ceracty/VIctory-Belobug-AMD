@@ -1,0 +1,5 @@
+﻿# O que o launcher cria ao rodar: logs, configuração e valores originais do jogo de cada PC.
+logs/
+launcher.json
+settings-original.json
+backup-*/
