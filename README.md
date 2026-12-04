@@ -16,16 +16,22 @@ One machine: Windows 11, Intel i7-14700HX, **16 GB RAM**, **RTX 4070 Laptop
 8 GB** (hybrid with Intel UHD), Series S profile, 1080p output, ray tracing
 off, the launcher's defaults, optimized (`--release`) build.
 
-| | Before this branch | Now |
-|---|---|---|
-| Prologue | 6-15 fps | 11-15 fps, steady |
-| Open world, median | 0-4 fps (2.8 median) | **~11 fps** (10-11) |
-| Open world, worst 10% | ~0.1-0.3 fps | ~5-8 fps |
-| Disk reads for paging in the world | 20,000-100,000 /s | ~2,000 /s |
-| The card's use of the PC's RAM | 6.6 GB | 4.7 GB |
+| | Before this branch | Now (rendered) | Now, with frame generation (shown) |
+|---|---|---|---|
+| Prologue / light scenes (< 3,000 draws) | 6-15 fps | 14-17 fps | ~28-34 fps |
+| Open world, 3,000-5,000 draws | 0-4 fps | 11-13 fps | ~22-27 fps |
+| Open world, heavy (5,000+ draws) | 0-4 fps | ~10-11 fps | ~20-22 fps (estimated: 2x rendered) |
+| Open world, worst 10% | ~0.1-0.3 fps | ~5-8 fps | |
+| Disk reads for paging in the world | 20,000-100,000 /s | ~2,000-9,000 /s | |
+| The card's use of the PC's RAM | 6.6 GB | 4.7 GB | |
 
-The open world is now bound by the card (~76-85 ms of GPU work a frame on this
-laptop), no longer by paging.
+Frame generation (optional, AMD FSR 3.1) gives one generated frame for every
+rendered one: in the first measured run every rendered frame had its pair. With
+10-17 rendered fps the generated frames show some ghosting on fast motion (AMD
+recommends about 60 rendered fps), and input still follows the rendered rate.
+The open world is now bound by the CPU side that translates and submits the
+title's work, no longer by paging; leaving the ray-tracing preparation out gave
+the card room for frame generation.
 
 ## What this branch changes
 
@@ -42,6 +48,19 @@ laptop), no longer by paging.
   (`VICTORY_VIEW_CACHE`, `VICTORY_LESS_LOCKS`), exact copies of read-only views
   on slabs in VRAM (`VICTORY_EXACT_SLAB`, `VICTORY_SLAB_VRAM`), unwatched
   memory compared instead of copied whole, joined barriers.
+- **Frame generation, optional** (`VICTORY_FSR_FRAMEGEN=1`): AMD FSR 3.1 on
+  the Series S profile, the title's FSR calls served by the PC upscaler, a
+  prepare pass matched to each present, the interface plane kept out of the
+  generated frames. Ported from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory)
+  925ac0a with [Port Gellhorn](https://github.com/luannzin/port-gellhorn)'s
+  Series S fixes.
+- **Ray-tracing preparation left out** (`VICTORY_SKIP_PIPELINES` with
+  `scripts\rt_work_off_hashes.txt`, now in release builds too): 43 shaders that
+  only prepare for ray tracing, which stays off. List by Dathinel
+  (victory-4gb) via codec-d/cool_fox and
+  [wardevsa/victory-pc-layer](https://github.com/wardevsa/victory-pc-layer).
+- **Textures hashed at most once a frame** (`VICTORY_TEXTURE_ONCE_A_FRAME=1`)
+  and a cheaper `card_dirty`, from wardevsa/victory-pc-layer.
 - **A launcher** (`play\Jogar.cmd`) with all of the above as defaults, the
   game's own graphics settings in groups, a safe mode, and an optional
   diagnostics build with the HUD (F3).
@@ -68,12 +87,20 @@ GB of RAM shows. For the HUD (F3) and detailed numbers in the log, also build
 `cargo build --locked --profile diag -p victory --features diagnostics` and
 tick **Build de diagnóstico**. If something goes wrong, try **Modo seguro**.
 
+For frame generation, put AMD's signed `amd_fidelityfx_upscaler_dx12.dll` and
+`amd_fidelityfx_framegeneration_dx12.dll` from the
+[FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+in `C:\victory-data\fidelityfx`; the launcher's **Geração de quadros FSR 3.1**
+option turns it on only when both are there.
+
 ### Em português
 
 Compile com `cargo build --locked --release -p victory`, abra `play\Jogar.cmd`,
 escolha o `game_scarlett_master.exe` da sua cópia em **Procurar...** e clique em
 **Jogar**. Feche navegador e outros programas antes: cada GB de RAM livre ajuda.
-Nenhum arquivo do jogo vem com este repositório.
+Para a geração de quadros (dobra os fps mostrados, com algum "fantasma" em
+movimento rápido), coloque as duas DLLs da AMD acima em
+`C:\victory-data\fidelityfx`. Nenhum arquivo do jogo vem com este repositório.
 
 ---
 
@@ -239,6 +266,14 @@ commits taken from elsewhere name the commit and its author.
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (925ac0a):
+  the FSR 3.1 frame generation.
+- **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: its Series S
+  frame-generation fixes (the HUD-less base plane, the fence waits).
+- **[wardevsa/victory-pc-layer](https://github.com/wardevsa/victory-pc-layer)**: textures
+  hashed once a frame, the cheaper `card_dirty`, and the port of the ray-tracing list.
+- **Dathinel** (victory-4gb), through **codec-d / cool_fox**: the list of ray-tracing
+  preparation shaders.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
