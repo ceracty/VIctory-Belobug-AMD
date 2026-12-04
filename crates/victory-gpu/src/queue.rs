@@ -1063,6 +1063,8 @@ extern "system" fn present(
             crate::resource::host_transition(over_res, over_state);
         }
         let _ = host;
+    } else {
+        crate::framegen::skipped_present();
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -1116,6 +1118,9 @@ fn show_planes(
         return;
     };
     let shown = host.present_planes(texture, state, overlay, what.frame);
+    if shown.is_none() {
+        crate::framegen::skipped_present();
+    }
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

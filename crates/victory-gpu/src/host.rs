@@ -1324,6 +1324,7 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 /// A host command list and its allocator (its own, or a lease on a shared
 /// one, `alloc`), always used together.
 pub(crate) struct HostList {
+    pub(crate) framegen_prepares: Mutex<Vec<crate::framegen::Prepare>>,
     /// With barriers held and joined, and its allocator (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -4351,6 +4352,7 @@ impl Host {
                 );
             }
             Ok(HostList {
+                framegen_prepares: Mutex::new(Vec::new()),
                 list: rec::Rec::new(list, lane),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -5781,6 +5783,17 @@ impl Host {
         crate::watch::ask_once(ranges);
     }
 
+    /// 2026-12-04: Publish prepares after the direct queue accepts their lists.
+    fn submitted_prepares(runs: &[&HostList]) {
+        if crate::framegen::recording() {
+            for list in runs {
+                for prepare in list.framegen_prepares.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    crate::framegen::submitted_prepare(prepare);
+                }
+            }
+        }
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -6089,6 +6102,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
+            Self::submitted_prepares(runs);
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -6201,6 +6215,7 @@ impl Host {
             }
             let _ = (_i, started);
         }
+        Self::submitted_prepares(runs);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -6708,6 +6723,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.framegen_prepares.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -9338,6 +9354,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 struct Presenter {
+    framegen: Option<crate::framegen::Swap>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -9461,6 +9478,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        let (framegen, shown) = crate::framegen::frame_line(self.frames, elapsed.as_secs_f64());
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -9675,7 +9693,7 @@ impl Meter {
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; left out by VICTORY_SKIP_PIPELINES {left_out:.0}; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{sparse_windows}{card_queues}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{sparse_windows}{card_queues}{framegen}",
                     sparse_windows = crate::sparse_windows::frame_line(frames),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -9727,7 +9745,8 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let rate = shown.map_or_else(|| format!("{fps:.0} fps"), |shown| format!("{fps:.0} rendered / ~{shown:.0} shown fps"));
+        let text = format!(" | VIctory {rate} {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -9839,6 +9858,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(fg) = p.framegen.as_mut() {
+                fg.resizing(&p.swap_chain);
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -9850,6 +9872,9 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    if let Some(fg) = p.framegen.as_mut() {
+                        fg.resized((width, height), format);
+                    }
                     tracing::info!(
                         width,
                         height,
@@ -9907,7 +9932,11 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            let mut hudless = crate::framegen::Resource::EMPTY;
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
+                if let Some(fg) = p.framegen.as_mut() {
+                    hudless = fg.copy_base_plane(&self.device, copy, texture, state, format);
+                }
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
@@ -10057,6 +10086,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            if let Some(fg) = p.framegen.as_mut() {
+                fg.before_present(&p.swap_chain, (width, height), hudless);
+            }
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
@@ -10099,14 +10131,17 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (framegen, swap_chain) = match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
+                Some((fg, chain)) => (Some(fg), chain),
+                None => (None, factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?),
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                framegen,
                 swap_chain,
                 width,
                 height,
@@ -10119,6 +10154,19 @@ impl Host {
                 panel: panel::Panel::new(),
             })
         }
+    }
+}
+
+/// 2026-12-04: Drain the direct queue and the FFX presenter before title exit.
+pub(crate) fn shutdown_framegen() {
+    let Some(host) = HOST.get().and_then(Option::as_ref) else { return };
+    crate::queue::before_sync();
+    let mut presenter = host.presenter.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = presenter.as_mut()
+        && let Some(fg) = p.framegen.take()
+    {
+        settle_now(WHY_SYNC);
+        fg.shutdown(&p.swap_chain);
     }
 }
 

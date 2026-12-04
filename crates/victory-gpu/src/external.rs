@@ -39,6 +39,11 @@ impl Recording<'_> {
         Some(())
     }
 
+    /// 2026-12-04: Carry the prepare through submission, even when recorded ahead.
+    pub(crate) fn prepared(&self, prepare: crate::framegen::Prepare) {
+        self.0.framegen_prepares.lock().unwrap_or_else(|e| e.into_inner()).push(prepare);
+    }
+
     /// Access flushes any pending host barriers before the provider runs.
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list

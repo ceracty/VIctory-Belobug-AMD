@@ -14,6 +14,8 @@
 #               VICTORY_UPLOAD_BUDGET_MB, VICTORY_VRAM_LOW and VICTORY_HEAP_TRIM: at most two of them
 #               at once (with -More too) while they are untested in the game
 # -Console      series-x (the default) or series-s (the default with -LowMemory or -LowEnd)
+# -More         Series S frame generation uses @{VICTORY_FSR_FRAMEGEN='1'; VICTORY_FSR_VERSION='3'}
+#               with both PC FidelityFX DLLs in VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(

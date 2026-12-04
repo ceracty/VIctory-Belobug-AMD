@@ -1,6 +1,7 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile.
+//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile or
+//! opts into frame generation on Series S.
 //! Other profiles keep the title's own console DLLs.
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
@@ -12,7 +13,8 @@
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! effects invoked by the title are refused. The host records its own
+//! optional frame generation prepare after a successful upscaler dispatch.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -26,6 +28,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
+
+pub use victory_gpu::framegen;
 
 use crate::{HleModule, hle_export};
 
@@ -157,6 +161,7 @@ struct Host {
     dispatch: Call,
     device: ID3D12Device,
     provider_id: u64,
+    fsr3: bool,
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -276,7 +281,12 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let (provider_id, version) = select_version(query, &device)?;
+    let fsr3 = match std::env::var("VICTORY_FSR_VERSION").as_deref() {
+        Ok("3") => true,
+        Err(_) => framegen::asked(),
+        _ => false,
+    };
+    let (provider_id, version) = select_version(query, &device, fsr3)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -288,6 +298,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             _library: library,
             device,
             provider_id,
+            fsr3,
         }
     };
     Ok((host, version))
@@ -298,8 +309,25 @@ fn is_fsr_4_1_2(name: &str) -> bool {
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// 2026-12-04: Prefer the newest 3.1 patch when the launcher asks for FSR 3.
+fn fsr_3_1_patch(name: &str) -> Option<u32> {
+    let name = name.trim();
+    let name = match name.get(..3) {
+        Some(head) if head.eq_ignore_ascii_case("fsr") => name[3..].trim_start(),
+        _ => name,
+    };
+    let name = name.strip_prefix(['v', 'V']).unwrap_or(name);
+    let patch = name.strip_prefix("3.1.")?;
+    let digits = patch.len() - patch.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    patch[..digits].parse().ok()
+}
+
 /// The SDK supplies the version id to put in the context creation chain.
-fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
+fn select_version(
+    query_fn: Call,
+    device: &ID3D12Device,
+    fsr3: bool,
+) -> Result<(u64, String), String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -331,20 +359,31 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         ));
     }
     let mut available = Vec::new();
+    let mut newest = None;
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1_2(&name) {
+            if !fsr3 && is_fsr_4_1_2(&name) {
                 return Ok((id, name));
+            }
+            if fsr3
+                && let Some(patch) = fsr_3_1_patch(&name)
+                && newest.as_ref().is_none_or(|(best, _, _)| patch > *best)
+            {
+                newest = Some((patch, id, name.clone()));
             }
             available.push(name);
         }
     }
+    if let Some((_, id, name)) = newest {
+        return Ok((id, name));
+    }
+    let version = if fsr3 { "3.1" } else { "4.1.2" };
     Err(format!(
-        "no FSR 4.1.2 provider for this adapter (available: {})",
+        "no FSR {version} provider for this adapter (available: {})",
         available.join(", ")
     ))
 }
@@ -442,12 +481,18 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1_2)
+        || !name.as_deref().is_some_and(|name| {
+            if host.fsr3 {
+                fsr_3_1_patch(name).is_some()
+            } else {
+                is_fsr_4_1_2(name)
+            }
+        })
     {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1.2"
+            "FidelityFX created a different provider than requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };
@@ -699,19 +744,58 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        if victory_gpu::framegen::recording() {
+            victory_gpu::framegen::prepare(
+                list,
+                &prepare_inputs(dispatch, &ctx.creation.description),
+            );
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                "FidelityFX 4 recorded the title's temporal dispatch");
+                "FidelityFX recorded the title's temporal dispatch");
         });
     } else {
         once!(
             warn,
             code,
-            "FidelityFX 4 provider rejected the title dispatch"
+            "FidelityFX provider rejected the title dispatch"
         );
     }
     code
+}
+
+/// 2026-12-04: Forward the host depth and motion vectors as given to the
+/// upscaler, and of the values after the sizes (sharpening, sharpness, frame
+/// time, pre-exposure, reset, near, far, vertical field of view, metres per
+/// unit, flags) the frame time, reset and camera.
+fn prepare_inputs(
+    dispatch: &DispatchUpscale,
+    create: &CreateUpscale,
+) -> victory_gpu::framegen::PrepareInputs {
+    let resource = |r: &Resource| victory_gpu::framegen::Resource {
+        resource: r.resource,
+        description: r.description,
+        state: r.state,
+    };
+    let s = &dispatch.settings;
+    let float = |i: usize| f32::from_bits(s[i]);
+    victory_gpu::framegen::PrepareInputs {
+        depth: resource(&dispatch.resources[1]),
+        motion: resource(&dispatch.resources[2]),
+        render_size: dispatch.render_size,
+        jitter: dispatch.jitter,
+        motion_scale: dispatch.motion_scale,
+        frame_time_ms: float(2),
+        // A C bool: its first byte (the rest is padding).
+        reset: s[4] & 0xff != 0,
+        near: float(5),
+        far: float(6),
+        fov: float(7),
+        meters: float(8),
+        upscaler_flags: create.flags,
+        max_render: create.max_render,
+    }
 }
 
 pub(crate) fn module() -> HleModule {

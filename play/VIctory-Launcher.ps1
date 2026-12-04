@@ -178,7 +178,7 @@ $levels = 'Original', 'Medio', 'Baixo'
 $cfg = [ordered]@{
     Exe = ''
     Gpu = ''; Patches = $true; Debug = $true; HeavyDebug = $false; Safe = $false; Unlock = $false; InPlace = $false
-    Light = $false; Out720 = $false; Out936 = $false; Sparse = $true; SparseBar = $true; SparseCard = $true; NoRtPrep = $true; DiagBuild = $false; ThinThreads = 12; TexVram = $false; Trace = $false; NoBackground = $false
+    Light = $false; Out720 = $false; Out936 = $false; Sparse = $true; SparseBar = $true; SparseCard = $true; NoRtPrep = $true; FrameGen = $true; FfxDir = 'C:\victory-data\fidelityfx'; DiagBuild = $false; ThinThreads = 12; TexVram = $false; Trace = $false; NoBackground = $false
     GfxSombras = ''; GfxLod = ''; GfxTexturas = ''; GfxEfeitos = ''; GfxResolucao = 'Medio'
     MemUpload = $false; MemVram = $false; MemTrim = $false; ViewCache = $true; LessLocks = $true; Profile = $false; Record = $false; JoinBarriers = $true; SlabVram = $true; ExactSlab = $true; PlacedOrder = $true; UnwatchedCompare = $true
 }
@@ -265,6 +265,7 @@ $cSparseBar = Fixed $false   # VICTORY_SPARSE_BAR: experimental, lento (fora da 
 # escrita pelo barramento. Começa sempre desmarcada.
 $cSparseCard = Fixed $false  # VICTORY_SPARSE_CARD: experimental, a placa caiu aos ~20 min (fora da versão pública)
 $cNoRtPrep = Add-Check 'Sem a preparação do ray tracing (recomendado)' $cfg.NoRtPrep 'VICTORY_SKIP_PIPELINES com scripts\rt_work_off_hashes.txt: 43 shaders que só preparam o ray tracing, que este launcher deixa desligado. Lista de Dathinel (victory-4gb) via cool_fox, trazida de wardevsa/victory-pc-layer: lá a placa foi de ~95% a 66% ocupada com a mesma imagem.'
+$cFrameGen = Add-Check 'Geração de quadros FSR 3.1 (DLLs da AMD em C:\victory-data\fidelityfx)' $cfg.FrameGen 'VICTORY_FSR_FRAMEGEN=1 e VICTORY_FSR_VERSION=3, portado do ReVIctory 925ac0a com os ajustes do Port Gellhorn para o Series S. A placa cria um quadro entre cada dois reais: ~2x os fps mostrados, com um pouco mais de atraso nos controles. Precisa de amd_fidelityfx_upscaler_dx12.dll e amd_fidelityfx_framegeneration_dx12.dll (FidelityFX SDK 2.4.0, Kits\FidelityFX\signedbin, do GitHub da AMD) na pasta. Sem elas o jogo roda normal.'
 # Saída 1664x936: o jogo caiu no carregamento (run 2026-11-30 05:33). O FSR4 do Series S só aceita saída
 # 1920x1080 ("maxUpscaleSize must be 1920x1080; received 1664x936") e o jogo divide por zero em +0x28f03e8,
 # o mesmo lugar da queda com VICTORY_FFX_SCALE=0.5. Fica desligada.
@@ -317,7 +318,7 @@ function Save-Config {
     $cfg.Patches = $cPatches.Checked; $cfg.Debug = $cDebug.Checked; $cfg.DiagBuild = $cDebug.Checked; $cfg.HeavyDebug = $cHeavy.Checked
     $cfg.Safe = $cSafe.Checked; $cfg.Unlock = $cUnlock.Checked; $cfg.InPlace = $cInPlace.Checked
     foreach ($g in $gfxCombos.Keys) { $cfg["Gfx$g"] = $levels[[Math]::Max(0, $gfxCombos[$g].SelectedIndex)] }
-    $cfg.Light = $false; $cfg.Out720 = $cOut720.Checked; $cfg.Out936 = $cOut936.Checked; $cfg.Sparse = $cSparse.Checked; $cfg.SparseBar = $cSparseBar.Checked; $cfg.SparseCard = $cSparseCard.Checked; $cfg.NoRtPrep = $cNoRtPrep.Checked
+    $cfg.Light = $false; $cfg.Out720 = $cOut720.Checked; $cfg.Out936 = $cOut936.Checked; $cfg.Sparse = $cSparse.Checked; $cfg.SparseBar = $cSparseBar.Checked; $cfg.SparseCard = $cSparseCard.Checked; $cfg.NoRtPrep = $cNoRtPrep.Checked; $cfg.FrameGen = $cFrameGen.Checked
     $cfg.NoBackground = $cNoBg.Checked
     $cfg.TexVram = $cTexVram.Checked; $cfg.ThinThreads = [int]$nThreads.Value; $cfg.Trace = $cTrace.Checked
     $cfg.MemUpload = $cMemUpload.Checked; $cfg.MemVram = $cMemVram.Checked; $cfg.MemTrim = $cMemTrim.Checked
@@ -430,6 +431,9 @@ data_dir = 'C:\victory-data\data'
 
 function Set-VictoryEnv {
     $keep = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
+    if ($env:VICTORY_FSR_FRAMEGEN -eq '1') {
+        $keep += 'VICTORY_FSR_FRAMEGEN', 'VICTORY_FSR_VERSION', 'VICTORY_FG_FENCE_WAIT', 'VICTORY_FRAMEGEN_HUDLESS', 'VICTORY_FRAMEGEN_DEBUG'
+    }
     Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $keep } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
     $e = [ordered]@{}
     foreach ($set in $base, $(if ($cSafe.Checked) { $safe } else { $fast }), $lowMemory) {
@@ -468,6 +472,11 @@ function Set-VictoryEnv {
         $rtList = Join-Path $repo 'scripts\rt_work_off_hashes.txt'
         if ($cNoRtPrep.Checked -and (Test-Path $rtList)) { $e.VICTORY_SKIP_PIPELINES = (Get-Content -LiteralPath $rtList -Raw).Trim() }
         $e.VICTORY_TEXTURE_ONCE_A_FRAME = '1'
+        # Geração de quadros FSR 3.1 (2026-12-04): só com as duas DLLs da AMD na pasta.
+        $ffx = [string]$cfg.FfxDir
+        if ($cFrameGen.Checked -and $ffx -and (Test-Path (Join-Path $ffx 'amd_fidelityfx_framegeneration_dx12.dll')) -and (Test-Path (Join-Path $ffx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+            $e.VICTORY_FIDELITYFX_DIR = $ffx; $e.VICTORY_FSR_FRAMEGEN = '1'; $e.VICTORY_FSR_VERSION = '3'
+        }
         # Cópias esparsas (crates\victory-gpu\src\sparse_windows.rs): RAM só onde o jogo tem páginas.
         if ($cSparse.Checked) { $e.VICTORY_SPARSE_WINDOWS = '1' }
         # ...também as que ficam na VRAM (VICTORY_SPARSE_BAR, 2026-11-30): cabem ~2x mais cópias nos 1.536 MB.
