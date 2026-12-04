@@ -29,9 +29,9 @@ Frame generation (optional, AMD FSR 3.1) gives one generated frame for every
 rendered one: in the first measured run every rendered frame had its pair. With
 10-17 rendered fps the generated frames show some ghosting on fast motion (AMD
 recommends about 60 rendered fps), and input still follows the rendered rate.
-The open world is now bound by the CPU side that translates and submits the
-title's work, no longer by paging; leaving the ray-tracing preparation out gave
-the card room for frame generation.
+The open world is now bound by the card, no longer by paging: in gameplay it
+is busy 90-95% of each frame (the emulator's own clock of what it has queued),
+and the CPU side waits 30-55 ms a frame for it.
 
 ## What this branch changes
 
